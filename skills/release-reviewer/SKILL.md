@@ -1,54 +1,47 @@
 ---
 name: release-reviewer
-description: Review direct pre-release blockers and new deployment dependencies for one explicit Repo and base/head branches. Produce one Traditional Chinese report with an editable dependency checklist inside the reviewed Repo; general merge review follows its own workflow.
+description: 上版前比對一個 Repo 的基礎分支與比較分支。找出本次直接引入的 P0／P1 阻擋與新增部署依賴，交付含可編輯人工核對清單的繁體中文 Release Report。
 ---
 
 # Release Reviewer｜上版檢查
 
-針對明確 Repo、基礎分支與比較分支，使用同一個 Skill Agent 執行預設靜態 Code Review，交付一份繁體中文 Release Report。只將本次變更直接造成、最終仍可觸發的 P0／P1 列為上板阻擋；新增依賴另列於人工部署 Checklist。沿用使用者選定的模型，不呼叫 GitLab API，不把上板核准或環境狀態推定為已確認。
+取得**入口 Repo、基礎分支、比較分支**。缺漏或有歧義時先補齊。工作區取自 VSCode，已儲存工作區使用 `--workspace-file`。Group 的 supporting Repo 取自明確的直屬 Git 根目錄或 VSCode roots。沿用目前模型，由同一 agent 對固定來源做靜態審查。
 
-使用者必須提供三項輸入：**Repo、基礎分支、比較分支**。缺漏或 Repo 有歧義時先釐清。工作區邊界取自 VSCode；一次審查只選一個入口 Repo。已儲存工作區用 --workspace-file，Group 的 supporting Repo 僅能取自明確直屬 Git 根目錄或 VSCode roots。
+## 1. 固定證據
 
-## 1. 固定版本與證據
-
-從入口 Repo 的 cwd 先讀一次 `capabilities`，再啟動 session。支援 `runtime_paths` 時核對 session 路徑；明確遠端分支另核對 `git_network` 路徑及設定來源。工作台 runner 的 `--runtime-root` 與 Git 鎖的 `GITLAB_WORKSPACE_RUNTIME_DIR` 分別設定，沿用工作台提供的共用位置；範例見[session 操作](references/session-workflow.md#runtime-預檢)。
+在入口 Repo 的 cwd 先查 `scripts/review_session.py capabilities`。有 `runtime_paths` 時核對 session 路徑；明確遠端分支另核對 `git_network` 路徑與設定來源。單庫的 session runtime 位於所有 Git Repo 外，工作台提供的 runner runtime 與 Git 鎖位置各自沿用。[Runtime 預檢](references/session-workflow.md#runtime-預檢)
 
 ~~~powershell
 python -X utf8 -B "<skill-dir>/scripts/review_session.py" start --workspace "<工作區>" --project "<Repo path>" --base "<基礎分支>" --head "<比較分支>"
 ~~~
 
-Workbench 提供 `--request-id` 時照原樣攜帶；重試沿用同一 ID，明確重新同步才建立新 ID。保存回傳的 request_id、runtime_root、context_dir、draft_path 與 files。先讀 owned workspace instructions 和所有固定 Repo 的適用 AGENTS.md 證據，再開始語意審查。從頭到尾沿用同一 request、固定 SHA、證據及搜尋紀錄；完整 capture 後才進入語意審查。
+工作台提供 `--request-id` 時照原樣攜帶；重試沿用原 ID，重新同步使用新 ID。短分支名只讀本機，明確的遠端 base/head 通過本機預檢後才精確 fetch；同步失敗保留錯誤。Supporting Repo 固定當下已提交 HEAD。capture 完成後，全程使用同一快照及已保存的搜尋證據。審查不呼叫 GitLab API。
 
-短分支名稱只解析本機分支，保持離線。只有明確的遠端 base/head 才在本機預檢成功後依 remote 精確 fetch 一次；同步失敗保留錯誤或缺口，絕不以舊 ref 替代。Supporting Repo 只固定擷取當下已提交 HEAD，不 fetch。capture 完成後，step、修稿、check、finish 和重試都不得新增網路讀取或 lazy fetch。啟動流程見[session 操作](references/session-workflow.md)；遇到修稿或錯誤再讀[續跑細節](references/session-details.md)。
+保存 `request_id`、`runtime_root`、`context_dir`、`draft_path` 與 `files`。讀取已擷取的 workspace instructions、各 Repo 適用的 `AGENTS.md` 與[審查規則](references/review-rules.md)。Group 再讀[契約與功能鏈](references/group-review.md)。
 
-## 2. 審查與依賴
+## 2. 逐項判斷阻擋、依賴與缺口
 
-先讀[審查規則及草稿欄位](references/review-rules.md)。只有 scope=group 才讀[Group 契約與功能鏈](references/group-review.md)；遇到新增或可能改變目標的資源時讀[依賴與上板 Checklist](references/resource-checks.md)。
-
-- 覆蓋全部必要變更、最終合併結果、適用指示與必要 merge parents。刪除／改名需查舊呼叫端和最終版本；其他歷史只沿具體線索追查。未知版本、必要 caller／consumer／mapping 缺證據時保留缺口。
-- P0／P1 必須由證據串起本次變更、觸發路徑、最終錯誤行為、上板影響與修正方向。發布前逐項對照入口 base → 最終版本：新 context 的 `baseline_reason` 說明新增的觸發條件，附 base 引用或固定 catalog 可證實的新增路徑。既有行為、新呼叫觸發舊函式或刪除端點時，讀[整合情境](references/review-examples.md)。只引用最小必要行段；既有缺陷、風格問題與單純缺少測試留在本次阻擋之外。
-- 新依賴以入口 base 的整個 Repo 為基準，查首次使用、部署定義、目標及操作權限。已使用資源、未使用設定、等價搬移與其他 Repo 已使用的資源，按既有語意判斷；單次搜尋零命中不足以排除關聯。未知 provider 不推定為 Kafka。
-- 對七類依賴與每個 supporting Repo 明確完成語意判斷或保留缺口。靜態檢查與實際環境確認分開；Checklist 的確認須有核對人、日期及驗證證據，不適用須寫理由。新增資源本身不自動成為程式阻擋。
-
-先使用 capture 產生的 worklist，再依 caller、consumer、alias 和契約批次讀取與搜尋。逐筆核對 Repo、source、ref、path、SHA 及行號。大型回應或恢復出現 `paging` 時，依[批次續讀](references/fast-session.md#唯讀恢復)確認實際讀過的頁面，直到待讀歸零；舊 helper 沿原游標。語意判斷完成後才更新審查覆蓋。階段切換或受阻時，用白話交代已完成的工作、正在核對的問題及還需何種資料。
+從 worklist 批次核對必要變更、最終合併結果、適用 merge parents 及 caller／consumer。刪除或改名追查舊使用者和最終版本。引用 Repo、source、ref、SHA、路徑及最小必要行段。回應含 `paging` 時依[批次續讀](references/fast-session.md#唯讀恢復)讀完必要頁面，舊 helper 沿原游標。
 
 ~~~powershell
 python -X utf8 -B "<skill-dir>/scripts/review_session.py" step --runtime-root "<runtime>" --request-id "<id>" --worklist "<context>/review-worklist.json" --response-format auto
 ~~~
 
-## 3. 完成草稿、核對並發布
+| 判斷 | 寫入草稿的依據 |
+| --- | --- |
+| 直接上版阻擋 | P0／P1 須串起本次變更、可達觸發、最終錯誤、上版影響與修正方向。`baseline_reason` 指出相較入口 base 的新條件，附 base 引用或固定 catalog 證實的新增路徑。舊函式被新呼叫觸發、刪除端點等案例見[整合情境](references/review-examples.md)。 |
+| 新增部署依賴 | 對七類依賴查入口 base 整個 Repo 的使用證據、部署定義、目標與操作權限。首次使用、改目標或新增權限依[部署核對規則](references/resource-checks.md)列提醒。例如新增使用一張表，程式路徑可成立時，列待核對的建表順序與服務帳號權限。 |
+| 必要證據缺口 | 每個 supporting Repo 和必要 caller、consumer 或 mapping 都須有判斷。版本、provider、別名或對應無法驗證時記錄缺口。一次搜尋零命中仍須檢查替代名稱和實際註冊處。 |
 
-完成 context 內的 ReleaseReviewDraft/v3 草稿。具備 `ReleaseReviewUpdates/v1` 時，以小型 UTF-8 更新檔保存已讀證據上的判斷及續讀進度；先提交草稿更新，再執行下一批證據操作。只有明確完成語意審查時才標記 reviewed；操作成功或證據已保存都不代表審查完成。保留結構、來源、搜尋、merge-parent、依賴與 Group 契約缺口。只記非機密鍵名和邏輯識別，勿將密碼、Token、金鑰或完整連線字串寫入草稿或報告。預檢欄位與 validator 規則以[審查規則](references/review-rules.md)為準；遇到預檢錯誤，依訊息修稿，不得把缺口改成完成。
+完成語意判斷後才標記 reviewed。用 `ReleaseReviewDraft/v3` 保存結果；支援 `ReleaseReviewUpdates/v1` 時，先提交本批已讀證據、判斷與續讀進度，再開始下一批。寫非機密鍵名及邏輯識別，保留各類覆蓋缺口。預設靜態審查；專案測試及部署驗證須有使用者明確要求與實際紀錄。
 
-草稿可驗證時執行 `check`，按[修稿](references/fast-session.md#修稿)合併修正有證據支持的欄位，再提交完整發布驗證：
+## 3. 核對草稿與發布收據
 
 ~~~powershell
 python -X utf8 -B "<skill-dir>/scripts/review_session.py" check --runtime-root "<runtime>" --request-id "<id>"
 python -X utf8 -B "<skill-dir>/scripts/review_session.py" finish --runtime-root "<runtime>" --request-id "<id>"
 ~~~
 
-只在入口 Repo 的 review-reports/ 產生一份含可編輯 Checklist 的報告，樣式見[報告風格](references/report-style.md)。Checklist 初始全為待確認；確認需填人、日期與實際證據，不適用需理由。程式靜態完整、尚有檢查缺口、等待人工核對上板條件、已檢查範圍未發現阻擋，須分別呈現。靜態完整不等於環境就緒、MR 驗證或核准上板。
+依 check 診斷在同一快照[修稿](references/fast-session.md#修稿)。支援 `summary_preview` 時核對遮蔽後摘要，將骨架文字換成實際結論。finish 在入口 Repo 的 `review-reports/` 交付一份[繁中報告](references/report-style.md)。Checklist 初始為待確認，確認須填核對人、日期、證據，不適用須附理由。人工更新限清單邊界。
 
-預設不執行專案測試或部署驗證；僅在使用者明確要求時執行並記錄。exit 3 表示同一 request 可修正並續跑，exit 2 表示終止錯誤。用 status 恢復工作；修稿途中保留 context，成功、取消、終止或最終放棄時清理 owned context。完整修稿、重試及清理規則見[續跑細節](references/session-details.md)。
-
-`check` 支援 `summary_preview` 時先核對遮蔽後摘要並更新骨架文字；完整審查不得沿用預設摘要。`publication.io`／exit 3 保留快照，修正指定寫入位置後以同一 ID 重試 `finish`。成品核對後，執行 `status --summary`（舊 helper 用 `status`）驗證收據，再回覆報告連結、直接阻擋與尚待核對／補查事項；人工修改限 Checklist 邊界。
+核對 `status --summary` 收據，舊 helper 用 `status`。回覆報告連結、已檢查範圍的直接阻擋、靜態缺口及待人工確認的上版條件。exit 3 可沿原 ID 修正，例如 `publication.io` 修復指定寫入位置後重試 finish。exit 2 回報終止錯誤。修稿保留 context，成功、取消、終止或最終放棄時依[續跑與清理](references/session-details.md)處理。

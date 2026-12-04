@@ -15,6 +15,7 @@ import review_coordinator as coordination
 import review_paging
 import review_runtime
 import review_session
+import resource_rules
 
 SCHEMA = "ReleaseReviewSession/v1"
 LIMIT = 24 * 1024
@@ -108,7 +109,7 @@ UPDATES_SCHEMA = "ReleaseReviewUpdates/v1"
 MAX_UPDATES_FILE_BYTES = 1024 * 1024
 MAX_PROGRESS_BYTES = 256 * 1024
 DRAFT_UPDATE_FIELDS = {"summary", "coverage", "merge_parent_review", "code_risks", "config_changes",
-                       "db_changes", "external_changes", "dependency_coverage", "functional_chain",
+                       "db_changes", "external_changes", "api_changes", "dependency_coverage", "functional_chain",
                        "chain_gaps", "supporting_coverage", "next_steps", "tests_executed",
                        "tests_not_executed", "limitations"}
 
@@ -369,6 +370,8 @@ def receipt_anchors(job, manifest):
         raise ValueError("Risk causality policy differs from this request.")
     if job.get("risk_baseline_policy") != manifest.get("risk_baseline_policy"):
         raise ValueError("Risk baseline policy differs from this request.")
+    if job.get("release_inventory_policy") != manifest.get("release_inventory_policy"):
+        raise ValueError("Release inventory policy differs from this request.")
     anchors = job.get("snapshot_receipts")
     captured = {item["id"]: item for item in manifest["repositories"] if item["status"] == "captured"}
     if not isinstance(anchors, dict) or set(anchors) != set(captured):
@@ -408,6 +411,9 @@ def diagnostics(draft, manifest, *, known_bounds=None):
     fields = ("coverage", "merge_parent_review", "code_risks", "config_changes", "db_changes",
               "external_changes", "dependency_coverage", "functional_chain", "chain_gaps",
               "supporting_coverage", "next_steps", "tests_executed", "tests_not_executed", "limitations")
+    kinds = set(resource_rules.dependency_categories(manifest))
+    if "api" in kinds:
+        fields += ("api_changes",)
     rows = {}
     for field in fields:
         value = draft.get(field, [] if field == "merge_parent_review" else None)
@@ -551,7 +557,6 @@ def diagnostics(draft, manifest, *, known_bounds=None):
                 error("coverage_sources", f"/coverage/{i}/evidence", "missing a required fixed comparison source")
     for path in sorted(expected - covered):
         error("missing_coverage", "/coverage", "missing changed path: " + path)
-    kinds = {"config", "db", "ftp", "sftp", "redis", "kafka", "other"}
     actual = [row.get("kind") for row in rows["dependency_coverage"] if isinstance(row, dict)]
     for kind in sorted(kinds - set(k for k in actual if isinstance(k, str))):
         error("missing_dependency", "/dependency_coverage", "missing dependency category: " + kind)
@@ -568,6 +573,8 @@ def diagnostics(draft, manifest, *, known_bounds=None):
         evidence = citations(row.get("evidence", []), f"/dependency_coverage/{i}/evidence")
         if row.get("status") == "reviewed" and expected and not final_evidence(evidence):
             error("dependency_final_source", f"/dependency_coverage/{i}/evidence", "reviewed dependency coverage needs final entry-version evidence")
+        if row.get("kind") == "api" and row.get("status") == "reviewed" and final_pair[0] != "merge-preview":
+            error("api_preview", f"/dependency_coverage/{i}/status", "API coverage needs a clean merge preview")
         if row.get("status") == "not-applicable" and not noop:
             error("noop", f"/dependency_coverage/{i}/status", "not-applicable requires the derived ancestor no-op policy")
     peers = {row["id"] for row in manifest["repositories"] if row["role"] == "supporting"}
@@ -681,11 +688,14 @@ def diagnostics(draft, manifest, *, known_bounds=None):
     last_priority = -1
     reviewed_paths = {row["path"] for row in rows["coverage"] if isinstance(row, dict)
                       and isinstance(row.get("path"), str) and row.get("status") == "reviewed" and row["path"] in expected}
-    for field, prefix, required in (
+    item_types = [
         ("code_risks", "R", ("title", "blocking_reason", "trigger", "impact", "recommendation", "scenario_source")),
         ("config_changes", "C", ("kind", "name", "description", "baseline_reason", "recommendation")),
         ("db_changes", "D", ("kind", "name", "description", "baseline_reason", "recommendation", "connection")),
-        ("external_changes", "E", ("kind", "name", "description", "baseline_reason", "recommendation", "connection"))):
+        ("external_changes", "E", ("kind", "name", "description", "baseline_reason", "recommendation", "connection"))]
+    if "api" in kinds:
+        item_types.append(("api_changes", "A", ("kind", "name", "description", "baseline_reason", "recommendation")))
+    for field, prefix, required in item_types:
         for i, row in enumerate(rows[field]):
             if not isinstance(row, dict):
                 error("object", f"/{field}/{i}", "item must be an object")
@@ -724,6 +734,12 @@ def diagnostics(draft, manifest, *, known_bounds=None):
                     definitions = citations(row.get("definition_evidence", []), f"/{field}/{i}/definition_evidence")
                     if row.get("definition_status") == "defined" and not final_evidence(definitions):
                         error("definition_final_source", f"/{field}/{i}/definition_evidence", "defined configuration needs final entry-version definition evidence")
+                if field == "api_changes" and (row.get("kind") != "api"
+                        or row.get("introduction", "resource-definition") != "resource-definition"):
+                    error("api_definition", f"/{field}/{i}", "an API change needs kind api and introduction resource-definition")
+                if ("api" in kinds and final_pair[0] != "merge-preview"
+                        and resource_rules.new_definition_needs_preview(field, row)):
+                    error("definition_preview", f"/{field}/{i}/evidence", "new API, configuration file and table definitions need a clean merge preview")
             evidence = citations(row.get("evidence", []), f"/{field}/{i}/evidence")
             valid_absence = False
             if field == "code_risks":
@@ -1029,6 +1045,7 @@ def start(args):
                    fixed_identity=fixed_identity(manifest),
                    risk_causality_policy=manifest["risk_causality_policy"],
                    risk_baseline_policy=manifest["risk_baseline_policy"],
+                   release_inventory_policy=manifest["release_inventory_policy"],
                    snapshot_receipts={item["id"]: frozen_evidence.receipt_digest(item["validation_receipt"])
                                       for item in manifest["repositories"] if item["status"] == "captured"},
                    metrics={"capture_seconds": time.perf_counter() - began,
@@ -1052,6 +1069,7 @@ def start(args):
                     "selected_repo": "entry", "entry_repo": "entry", "repositories": repo_index(manifest),
                     "required_coverage": coordination.read_json(context / "review-worklist.json")["required_coverage"],
                     "required_merge_views": manifest.get("required_merge_views", []),
+                    "release_inventory_policy": manifest["release_inventory_policy"],
                     "workspace_instructions": manifest.get("workspace_instructions", []),
                     "network_activity": manifest["network_activity"], "network_log": manifest["network_log"],
                     "files": summary["files"], "step": {"operations": ["read", "read-window", "search", "list", "instructions", "patch", "view"],

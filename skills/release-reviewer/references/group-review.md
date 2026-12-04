@@ -1,12 +1,12 @@
 # Group 功能鏈審查
 
-一次只比較入口 Repo 的基礎／比較分支；其他 Repo 是上下游固定來源，不比較其分支差異。catalog 為本次範圍：關聯 Repo 一律固定擷取時已提交 HEAD，含有效 detached HEAD；不 fetch、不納入工作檔。缺少 HEAD、Repo 或物件時保留缺口。所有可用內容封存在 owned snapshot，後續讀取與驗證不依賴原 Repo。
+比對入口 Repo 的 base/head。候選來自 Group 的直屬 Git 根，或 VS Code 宣告的 workspace roots。以每個候選擷取時已提交的 HEAD 建立固定證據，包含有效 detached HEAD。Supporting 取本機版本。缺少必要 Repo、HEAD 或物件時保留缺口。
 
-從入口 base 與最終預覽的變更找出功能入口、API 呼叫／回應、事件 Topic／payload、共用契約、DB／快取讀寫，搜尋所有關聯來源，沿實際上下游繼續追查。至少確認處理、錯誤／重送路徑、授權、結果與新舊版本相容性。被移除的行為也要追查既有消費端。用已訪問的 Repo／契約／路徑集合結束循環，不能因遇到回呼就省略後續結果。
+由入口 base 與最終預覽的差異找出 API 呼叫／回應、事件 Topic／payload、共用契約及資料對應。依各候選的固定程式、別名或註冊處定向搜尋，再沿證實相關的 Repo 追查直接與間接上下游。核對處理結果、錯誤／重送路徑、授權與新舊相容性。刪除或改名時也查原消費端，循環用已訪問的 Repo／契約／路徑集合收斂。
 
-先核對[祖先分支無新增內容](review-rules.md#祖先分支無新增內容)的完整條件；所有 catalog Repo captured 且沒有任何必要缺口才可免追查。成立時保留每個 supporting 覆蓋項，由 agent 明確判為 `not-applicable`，填非空理由、空 `searches`／`evidence`，不為 base 既有內容補建功能鏈。政策標記或單次零命中不能代替完整判定。
+確認[祖先分支無新增內容](review-rules.md#祖先分支無新增內容)的完整條件後，才可免追查。
 
-Wiki／文件只供導覽，引用須回到固定程式或部署來源。必要關係的對應 Repo／契約缺失，或動態目標無法解析而影響本次判斷時，寫 chain_gaps。範圍起點與環境核對依[缺口邊界](review-rules.md#靜態缺口與環境核對)；來源已查且確定無關的 Repo 要保留判定理由，不能只以單次零命中略過。
+Wiki／文件供導覽，證據取固定程式或部署來源。比對實際契約與替代名稱後，記錄 Repo 無關的依據。必要版本或對應缺失時依[缺口邊界](review-rules.md#靜態缺口與環境核對)填 `chain_gaps`。
 
 ## 草稿欄位
 

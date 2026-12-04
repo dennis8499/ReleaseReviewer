@@ -214,7 +214,8 @@ class ReportTests(RepoTest):
     def test_resource_category_omission_is_rejected_and_unreviewed_is_incomplete(self):
         context, manifest = self.capture()
         draft = draft_for(manifest)
-        draft["dependency_coverage"].pop()
+        draft["dependency_coverage"] = [category for category in draft["dependency_coverage"]
+                                        if category["kind"] != "other"]
         with self.assertRaisesRegex(ValueError, "缺少設定"):
             release_report.validate_result(draft, manifest, context)
         draft = draft_for(manifest)
@@ -259,13 +260,20 @@ class ReportTests(RepoTest):
         result = release_report.validate_result(draft_for(manifest), manifest, context)
         self.assertEqual(result["status"], "沒有差異")
         self.assertEqual(result["config_changes"] + result["db_changes"], [])
+        self.assertEqual([], result["api_changes"])
+        self.assertEqual([], result["checklist"])
 
 
     def test_only_direct_blockers_are_accepted_and_reason_is_required(self):
+        import review_flow
+
         context, manifest, draft = self.valid_draft()
         for priority in ("P2", "P3"):
             changed = copy.deepcopy(draft)
             changed["code_risks"][0]["priority"] = priority
+            diagnostics = review_flow.diagnostics(changed, manifest)
+            self.assertIn(("priority", "/code_risks/0/priority"),
+                          [(row["code"], row["pointer"]) for row in diagnostics["errors"]])
             with self.assertRaisesRegex(ValueError, "P0／P1"):
                 release_report.validate_result(changed, manifest, context)
         del draft["code_risks"][0]["blocking_reason"]

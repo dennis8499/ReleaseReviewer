@@ -14,7 +14,7 @@ release_report.py 的 --retain-on-validation-error 在可修正草稿錯誤時�
 及 SHA-256。解壓套件驗證包含擷取與發布，無 MergeReviewer 執行期依賴。
 正式提交另由 Linux／Windows × Python 3.10／3.14 CI 執行完整測試及封裝。
 
-效能數字及其固定候選、樣本和限制保留在 [效能驗證](performance.md)，
+效能數字及其固定候選、樣本和限制保留在 [效能驗證](https://github.com/dennis8499/ReleaseReviewer/blob/85310845eda78b98f8492c5b17942bd3c8c04202/docs/performance.md)，
 不把 helper 測試或既有量測解讀為實際部署環境驗收。
 
 發行附件為 release-reviewer-0.4.0.zip 與 release-reviewer-0.4.0.zip.sha256。

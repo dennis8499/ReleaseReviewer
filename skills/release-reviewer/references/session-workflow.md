@@ -32,6 +32,8 @@ try {
 
 A preflight failure includes `preflight.kind`, `path`, `setting_source`, `fetch_started=false` and `fetch_attempt_count=0`. Fix the named setting rather than probing unrelated paths. A terminal request remains terminal; a new capture uses a new request ID. Local branch requests never probe or use the network runtime.
 
+If Git reports `dubious ownership` before capture, keep the first diagnostic and verify the exact Repo belongs to the declared scope. Set `GIT_CONFIG_COUNT` and the corresponding `GIT_CONFIG_KEY_n=safe.directory` / `GIT_CONFIG_VALUE_n=<exact-path>` only for that helper process, appending to existing entries. Keep global settings and other paths out of the override. Once sources are frozen or explicit refs synced, use their recorded versions and preserve any resulting gaps.
+
 Read workspace instructions and fixed AGENTS.md evidence before semantic review. Complete capture for every available Repo before review begins. A local branch stays offline; explicit remote base/head refs are fetched once per remote after local preflight; supporting Repo HEADs are captured locally. Capture completion freezes every source. Later steps, validation, draft repair and retries use the same evidence and make no new network requests.
 
 ## Review and publish

@@ -125,7 +125,7 @@ def draft_for(manifest):
                 items.append(citation(manifest, source, path, ref=reference))
         parent_reviews.append({"id": view["id"], "status": "reviewed", "reason": "測試作者已對照此固定parent及最終版本。",
                                "evidence": items, "final_ref": final_ref})
-    return {"schema": "ReleaseReviewDraft/v3", "summary": "測試固定版本的上板檢查。", "merge_parent_review": parent_reviews,
+    draft = {"schema": "ReleaseReviewDraft/v3", "summary": "測試固定版本的上板檢查。", "merge_parent_review": parent_reviews,
             "coverage": coverage, "code_risks": [], "config_changes": [], "db_changes": [],
             "external_changes": [], "supporting_coverage": [], "functional_chain": [], "chain_gaps": [],
             "dependency_coverage": [{"kind": kind, "status": "reviewed", "reason": "已檢視固定變更與依賴使用。",
@@ -133,6 +133,13 @@ def draft_for(manifest):
             "next_steps": ["開發核對程式風險；維運核對上板準備。"],
             "tests_executed": [], "tests_not_executed": ["本次未執行專案測試、部署或 DB 查詢。"],
             "limitations": []}
+    if manifest.get("release_inventory_policy") == "release-additions/v1":
+        draft["api_changes"] = []
+        draft["dependency_coverage"].append({"kind": "api",
+            "status": "reviewed" if final == "merge-preview" else "not-reviewed",
+            "reason": "已核對合併預覽的 API 定義。" if final == "merge-preview" else "無乾淨合併預覽。",
+            "evidence": dependency_evidence if final == "merge-preview" else []})
+    return draft
 
 
 def baseline_search(context, manifest, query):

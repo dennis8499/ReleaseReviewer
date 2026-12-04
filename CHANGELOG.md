@@ -65,7 +65,7 @@
 - Shorten the always-loaded skill and disclose Group, resource and recovery details by scenario. Keep Context, Draft and Report v3 and legacy response compatibility.
 - Expand blind source-only fixtures for Table, FTP, SFTP, target changes, permissions and cross-Repo contract breaks; add a Codex matrix runner that retains redacted reports and leaves semantic scoring explicitly incomplete pending independent oracle review.
 - Preserve HTTP/HTTPS URLs while redacting local Windows drive paths in benchmark artifacts; add regression coverage and restore the scorecard link.
-- Publish the 0.10.0 Skill ZIP after the tag workflow validates the complete Windows/Python 3.10 and 3.14 matrix and canonical asset bytes. Helper performance targets pass; full paired Agent timing and three-model semantic scoring remain known acceptance limits. See the [release notes](docs/releases/v0.10.0.md) and [acceptance record](docs/optimization-candidate-v0.10.0.md).
+- Publish the 0.10.0 Skill ZIP after the tag workflow validates the complete Windows/Python 3.10 and 3.14 matrix and canonical asset bytes. Helper performance targets pass; full paired Agent timing and three-model semantic scoring remain known acceptance limits. See the [release notes](docs/releases/v0.10.0.md) and [acceptance record](https://github.com/dennis8499/ReleaseReviewer/blob/85310845eda78b98f8492c5b17942bd3c8c04202/docs/optimization-candidate-v0.10.0.md).
 
 ## 0.9.0 - 2026-10-28
 

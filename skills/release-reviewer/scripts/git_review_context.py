@@ -19,6 +19,7 @@ import git_support as git
 import group_context
 import review_session
 import review_worklist
+import resource_rules
 import frozen_evidence
 import review_runtime
 import merge_parent_coverage
@@ -47,7 +48,8 @@ def capture_summary(manifest: dict) -> dict:
         "schema": SUMMARY_SCHEMA, "context_schema": manifest["schema"],
         "skill_version": (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip(),
         **{key: manifest[key] for key in identity},
-        **{key: manifest[key] for key in ("coverage_policy", "network_activity", "network_log") if key in manifest},
+        **{key: manifest[key] for key in ("coverage_policy", "release_inventory_policy", "network_activity", "network_log")
+           if key in manifest},
         "merge_preview": {key: preview[key] for key in ("status", "tree_sha")},
         "counts": {"repositories": len(manifest["repositories"]),
                    "changed_files": len(manifest["changed_files"]),
@@ -327,6 +329,7 @@ def _build_manifest(args: argparse.Namespace) -> dict:
             "network_activity": git.network_activity(), "network_log": git.network_log(), "coverage_policy": "ancestor-noop/v1",
             "risk_causality_policy": review_worklist.RISK_POLICY,
             "risk_baseline_policy": review_worklist.BASELINE_POLICY,
+            "release_inventory_policy": resource_rules.RELEASE_INVENTORY_POLICY,
             "release_changes": release_changes, "merge_preview": preview,
             "merge_commits": merge_commits,
             "context_gaps": sorted(set(gaps)), "context_complete": not gaps,

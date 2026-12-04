@@ -1,5 +1,8 @@
 """Deployment questions generated for every validated new dependency."""
 
+RELEASE_INVENTORY_POLICY = "release-additions/v1"
+CHANGE_FIELDS = ("config_changes", "db_changes", "external_changes", "api_changes")
+
 COMMON = [
     ("network", "確認目標主機、連接埠、DNS／路由與防火牆已開通；本機依賴可記錄不適用理由。"),
     ("transport", "確認 TLS／憑證／加密方式與目標環境相符；不適用時說明原因。"),
@@ -11,6 +14,9 @@ DB = [
     ("schema", "確認目標 DB／schema 與所需資料表、欄位、View 或預存程序已建立或套用。"),
     ("migration", "確認 migration／DDL 執行順序、鎖定與資料回填，以及新舊程式版本相容性。"),
     ("permissions", "確認實際服務帳號具備本次操作所需 DB／物件權限；其他服務可用不代表本服務已授權。"),
+]
+API = [
+    ("api-contract", "確認 API 已部署至目標環境，並核對路由或服務操作、版本、授權與呼叫契約。"),
 ]
 EXTERNAL = {
     "ftp": [("passive-channel", "確認 FTP 主動／被動模式及資料通道連接埠的防火牆規則。"),
@@ -30,14 +36,37 @@ EXTERNAL = {
 }
 
 
+def dependency_categories(manifest: dict) -> tuple[str, ...]:
+    categories = ("config", "db", *EXTERNAL)
+    policy = manifest.get("release_inventory_policy")
+    if policy is None:
+        return categories
+    if policy != RELEASE_INVENTORY_POLICY:
+        raise ValueError("Unsupported release inventory policy.")
+    return (*categories, "api")
+
+
+def new_definition_needs_preview(field, change):
+    return field == "api_changes" or (
+        change.get("introduction") == "resource-definition" and change.get("kind") in ("config-file", "table"))
+
+
+def dependencies(result: dict) -> list[dict]:
+    return [dependency for field in CHANGE_FIELDS for dependency in result.get(field, [])]
+
+
 def build_checklist(result: dict) -> list[dict]:
     checks = []
-    for field in ("config_changes", "db_changes", "external_changes"):
-        for dependency in result[field]:
+    for field in CHANGE_FIELDS:
+        for dependency in result.get(field, []):
             name = dependency["name"]
-            connection = dependency.get("connection", "入口服務設定")
-            rules = CONFIG if field == "config_changes" else COMMON + (
-                DB if field == "db_changes" else EXTERNAL[dependency["kind"]])
+            connection = dependency.get("connection", "入口服務" if field == "api_changes" else "入口服務設定")
+            if field == "api_changes":
+                rules = API
+            elif field == "config_changes":
+                rules = CONFIG
+            else:
+                rules = COMMON + (DB if field == "db_changes" else EXTERNAL[dependency["kind"]])
             for operation, question in rules:
                 if operation == "network":
                     question = (f"確認目標「{name}」及連線／服務身分「{connection}」的主機、連接埠、"

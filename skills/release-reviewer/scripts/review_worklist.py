@@ -7,6 +7,7 @@ from pathlib import Path
 import evidence as ev
 import merge_parent_coverage
 import coverage_policy
+import resource_rules
 
 RISK_POLICY = "diff-causality/v1"
 BASELINE_POLICY = "entry-base/v1"
@@ -184,6 +185,7 @@ def prepare(manifest):
     worklist = {"schema": "ReleaseReviewWorklist/v1", "requests": requests,
                 "metadata_only": metadata, "required_coverage": coverage,
                 "merge_parent_views": parent_views, "diff_roots": manifest.get("diff_roots", [])}
+    categories = resource_rules.dependency_categories(manifest)
     draft = {"schema": "ReleaseReviewDraft/v3", "report_layout": "engineering-review/v2", "summary": DEFAULT_SUMMARY,
              **({"risk_causality_policy": manifest["risk_causality_policy"]} if manifest.get("risk_causality_policy") else {}),
              **({"risk_baseline_policy": manifest["risk_baseline_policy"]} if manifest.get("risk_baseline_policy") else {}),
@@ -196,10 +198,12 @@ def prepare(manifest):
                  for repo in manifest["repositories"] if repo["role"] == "supporting"],
              "dependency_coverage": [
                  {"kind": kind, "status": "not-reviewed", "reason": "尚未核對此類依賴。", "evidence": []}
-                 for kind in ("config", "db", "ftp", "sftp", "redis", "kafka", "other")],
+                 for kind in categories],
              "next_steps": ["完成固定變更、功能鏈與依賴語意審查，再由負責人核對實際環境。"],
              "tests_executed": [], "tests_not_executed": ["本次未執行專案測試、部署或環境連線。"],
              "limitations": []}
+    if "api" in categories:
+        draft["api_changes"] = []
     return worklist, draft
 
 

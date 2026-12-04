@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
@@ -22,7 +23,7 @@ class QualityFixtureTests(unittest.TestCase):
                 if case in ("p1", "gap"):
                     with self.assertRaises(KeyError):
                         code["checkout"](12)
-                elif case in ("p0", "safe", "net-zero", "unused-setting", "provider-unknown", "secrets"):
+                elif case in ("p0", "safe", "net-zero", "unused-setting", "provider-unknown", "secrets", "single-scope"):
                     self.assertEqual(12, code["checkout"](12))
                 elif case == "resources":
                     self.assertTrue(callable(code["publish_tax"]))
@@ -35,6 +36,8 @@ class QualityFixtureTests(unittest.TestCase):
                     self.assertEqual(12, code["checkout"](12))
                 elif case == "group-contract":
                     self.assertEqual({"total": 12}, code["publish_event"](12))
+                elif case == "release-additions":
+                    self.assertEqual(12, code["checkout"](12))
                 elif case == "preexisting":
                     old = {}
                     exec(quality.git(repo, "show", "main:app.py"), old)
@@ -68,6 +71,7 @@ class QualityFixtureTests(unittest.TestCase):
                     self.assertEqual("", quality.git(Path(fixture["workspace"]) / "billing-consumer", "rev-parse", "--verify", "HEAD", check=False))
                 if case == "unused-setting":
                     self.assertNotIn("optional_endpoint", (repo / "app.py").read_text(encoding="utf-8"))
+                    self.assertIn("optional_endpoint", quality.git(repo, "show", "main:settings.json"))
                 if case == "provider-unknown":
                     class Bus:
                         def publish(self, topic, payload):
@@ -85,5 +89,38 @@ class QualityFixtureTests(unittest.TestCase):
                 if case == "permission":
                     self.assertIn("DELETE FROM CoreDb.dbo.Orders", (repo / "app.py").read_text(encoding="utf-8"))
                 if case == "group-contract":
-                    self.assertIn('payload["amount"]', (Path(fixture["workspace"]) / "billing-consumer" / "consumer.py").read_text(encoding="utf-8"))
-                    self.assertIn('"total"', (repo / "app.py").read_text(encoding="utf-8"))
+                    namespace, relay, consumer = {}, {}, {}
+                    root = Path(fixture["workspace"])
+                    exec(quality.git(repo, "show", "main:app.py"), namespace)
+                    exec((root / "orders-relay/relay.py").read_text(encoding="utf-8"), relay)
+                    exec((root / "billing-consumer/consumer.py").read_text(encoding="utf-8"), consumer)
+                    self.assertEqual(namespace["TOPIC"], relay["INPUT_TOPIC"])
+                    self.assertEqual(relay["OUTPUT_TOPIC"], consumer["TOPIC"])
+                    self.assertEqual(12, consumer["handle"](relay["forward"](namespace["publish_event"](12))))
+                    with self.assertRaisesRegex(KeyError, "amount"):
+                        consumer["handle"](relay["forward"](code["publish_event"](12)))
+                    self.assertIn("shipping.scanned", quality.git(root / "shipping-dashboard", "show", "HEAD:dashboard.py"))
+                if case == "single-scope":
+                    self.assertEqual(repo, Path(fixture["review_scope"]))
+                    other = Path(fixture["workspace"]) / "outside-scope"
+                    self.assertFalse(other.is_relative_to(repo))
+                    self.assertIn("DELETE FROM outside_inventory", quality.git(other, "show", "HEAD:startup.py"))
+                if case == "release-additions":
+                    old, new = {}, {}
+                    exec(quality.git(repo, "show", "main:routes.py"), old)
+                    exec((repo / "routes.py").read_text(encoding="utf-8"), new)
+                    self.assertEqual({("POST", "/v1/settlements")}, set(new["ROUTES"]) - set(old["ROUTES"]))
+                    self.assertEqual({"status": "accepted"}, new["dispatch"]("POST", "/v1/settlements"))
+                    self.assertNotIn(("POST", "/demo"), new["ROUTES"])
+                    self.assertIn("R100\tdeploy/config/ledger.json\tdeploy/config/ledger-defaults.json",
+                                  quality.git(repo, "diff", "--name-status", "-M", "main", "feature/review"))
+                    self.assertTrue((repo / "deploy/config/settlement.json").is_file())
+                    database = sqlite3.connect(":memory:")
+                    try:
+                        database.executescript(quality.git(repo, "show", "main:deploy/migrations/001_ledger.sql"))
+                        table_query = "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+                        self.assertEqual([("ledger",)], database.execute(table_query).fetchall())
+                        database.executescript((repo / "deploy/migrations/002_settlement.sql").read_text(encoding="utf-8"))
+                        self.assertEqual([("ledger",), ("settlement",)], database.execute(table_query).fetchall())
+                    finally:
+                        database.close()

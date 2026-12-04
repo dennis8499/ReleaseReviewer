@@ -153,11 +153,12 @@ def main(argv=None):
     parser.add_argument("--matrix", type=Path, required=True)
     parser.add_argument("--scores", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--case", action="append", choices=runner.create_quality_fixture.CASES, dest="cases")
     args = parser.parse_args(argv)
     try:
         if args.output.resolve() in (args.matrix.resolve(), args.scores.resolve()):
             raise ValueError("Scored output must preserve the original matrix and independent review file.")
-        result = score_files(args.matrix, args.scores)
+        result = score_files(args.matrix, args.scores, required_cases=args.cases)
         with args.output.open("x", encoding="utf-8", newline="\n") as stream:
             stream.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         print(json.dumps({key: result[key] for key in ("semantic_scoring_complete", "acceptance_complete", "acceptance_passed")}))

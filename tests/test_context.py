@@ -1,11 +1,24 @@
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from support import *
 
 
 class ContextTests(RepoTest):
+    def test_single_repo_does_not_read_sibling_sources(self):
+        sibling = init_repo(self.root, "other-service")
+        write(sibling, "consumer.py", "OUTSIDE_WORKSPACE = True\n")
+        git(sibling, "add", ".")
+        git(sibling, "commit", "-m", "sibling source")
+        with patch.object(context_helper.git, "run_git", wraps=context_helper.git.run_git) as calls:
+            context, manifest = self.capture(workspace=self.repo)
+        self.assertEqual(["entry"], [row["id"] for row in manifest["repositories"]])
+        self.assertFalse(any(Path(call.args[0]).resolve().is_relative_to(sibling)
+                             for call in calls.call_args_list))
+        self.assertEqual([], evidence.search(manifest, context, "merge-preview", "OUTSIDE_WORKSPACE")["matches"])
+
     def test_merge_preview_and_actual_release_scope(self):
         context, manifest = self.capture()
         self.assertEqual(manifest["merge_preview"]["status"], "clean")

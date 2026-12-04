@@ -17,7 +17,9 @@ class WorklistTests(RepoTest):
         self.assertIn(("entry", "merge-preview", manifest["merge_preview"]["tree_sha"], "src/service.py"), keys)
         self.assertEqual({r["path"] for r in draft["coverage"]}, {"src/service.py", "src/settings.json"})
         self.assertTrue(all(c["status"] == "not-reviewed" for c in draft["coverage"] + draft["dependency_coverage"]))
-        self.assertEqual({c["kind"] for c in draft["dependency_coverage"]}, {"config", "db", "ftp", "sftp", "redis", "kafka", "other"})
+        self.assertEqual({"config", "db", "ftp", "sftp", "redis", "kafka", "other", "api"},
+                         {c["kind"] for c in draft["dependency_coverage"]})
+        self.assertEqual([], draft["api_changes"])
         result = release_report.validate_result(draft, manifest, context)
         self.assertFalse(result["review_complete"])
         self.assertEqual("incomplete", result["release_assessment"])

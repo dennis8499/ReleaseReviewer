@@ -225,13 +225,16 @@ def final_version(manifest):
     return "head", manifest["head_sha"]
 
 
-def draft_citation_requests(draft):
+def draft_citation_requests(draft, manifest):
     """Select only citation locations the v3 validator itself can consume."""
     if not isinstance(draft, dict):
         return []
     requests = []
-    for field in ("coverage", "merge_parent_review", "code_risks", "config_changes", "db_changes",
-                  "external_changes", "supporting_coverage", "functional_chain", "dependency_coverage"):
+    fields = ("coverage", "merge_parent_review", "code_risks", "config_changes", "db_changes",
+              "external_changes", "supporting_coverage", "functional_chain", "dependency_coverage")
+    if "api" in resource_rules.dependency_categories(manifest):
+        fields += ("api_changes",)
+    for field in fields:
         items = draft.get(field)
         if not isinstance(items, list):
             continue
@@ -258,7 +261,7 @@ def validate_result(draft, manifest, context, *, on_metrics=None):
     with ev.operation_cache(manifest, context) as operation:
         try:
             ev.validate_recorded_searches(context, manifest)
-            ev._prefetch_reads(manifest, context, draft_citation_requests(draft))
+            ev._prefetch_reads(manifest, context, draft_citation_requests(draft, manifest))
             return _validate_result(draft, manifest, context)
         finally:
             operation["metrics"].update(
@@ -299,11 +302,17 @@ def _validate_result(draft, manifest, context):
         result["risk_baseline_policy"] = baseline_policy
     if layout is not None:
         result["report_layout"] = layout
-    for field in ("coverage", "code_risks", "config_changes", "db_changes", "external_changes", "dependency_coverage"):
+    required_categories = set(resource_rules.dependency_categories(manifest))
+    dependency_groups = [("config_changes", "C", CONFIG_KINDS), ("db_changes", "D", set(DB_KINDS)),
+                         ("external_changes", "E", EXTERNAL_KINDS)]
+    if "api" in required_categories:
+        dependency_groups.append(("api_changes", "A", {"api"}))
+    dependency_fields = tuple(field for field, _, _ in dependency_groups)
+    for field in ("coverage", "code_risks", *dependency_fields, "dependency_coverage"):
         draft_require(isinstance(draft.get(field), list), f"{field} 必須是陣列。")
     noop = coverage_policy.ancestor_noop(manifest)
     if noop:
-        for field in ("code_risks", "config_changes", "db_changes", "external_changes", "functional_chain"):
+        for field in ("code_risks", *dependency_fields, "functional_chain"):
             draft_require(not draft.get(field), "祖先無差異範圍不能新增風險、部署依賴或功能鏈。")
     for field in ("next_steps", "tests_executed", "tests_not_executed", "limitations"):
         result[field] = strings(draft.get(field), field)
@@ -393,9 +402,7 @@ def _validate_result(draft, manifest, context):
         risks.append(risk)
     result["code_risks"] = risks
     searches = {}
-    for field, prefix, kinds in (("config_changes", "C", CONFIG_KINDS),
-                                 ("db_changes", "D", set(DB_KINDS)),
-                                 ("external_changes", "E", EXTERNAL_KINDS)):
+    for field, prefix, kinds in dependency_groups:
         changes = []
         identities = set()
         for number, item in enumerate(draft[field], 1):
@@ -404,9 +411,13 @@ def _validate_result(draft, manifest, context):
             change = {k: text(item.get(k), k) for k in
                       ("id", "kind", "name", "description", "baseline_reason", "recommendation")}
             draft_require(change["kind"] in kinds, f"{field} 類型無效。")
-            change["introduction"] = item.get("introduction", "first-use")
+            change["introduction"] = item.get("introduction", "resource-definition" if field == "api_changes" else "first-use")
             draft_require(isinstance(change["introduction"], str) and change["introduction"] in INTRODUCTIONS,
                           "新增依賴判定類型無效。")
+            if field == "api_changes":
+                draft_require(change["introduction"] == "resource-definition", "新增 API 須使用 resource-definition。")
+            if "api" in required_categories and resource_rules.new_definition_needs_preview(field, change):
+                draft_require(final_pair[0] == "merge-preview", "新增 API、設定檔或資料表定義須有乾淨合併預覽。")
             change["evidence"] = cached_citations(item.get("evidence", []), manifest, context)
             change["diff_roots"] = review_worklist.validate_diff_roots(item, manifest, change["evidence"], require=draft_require)
             change["diff_reason"] = item.get("diff_reason", "未提供")
@@ -432,6 +443,8 @@ def _validate_result(draft, manifest, context):
                                    for e in change["definition_evidence"]),
                                "已有定義須附最終版本中的設定定義證據。")
                 identity = (change["kind"], change["name"])
+            elif field == "api_changes":
+                identity = change["name"]
             else:
                 change["connection"] = text(item.get("connection"), "connection")
                 change["resolution"] = item.get("resolution")
@@ -454,7 +467,7 @@ def _validate_result(draft, manifest, context):
     for item in draft["dependency_coverage"]:
         draft_require(isinstance(item, dict), "依賴覆蓋項目須為物件。")
         kind = item.get("kind")
-        draft_require(isinstance(kind, str) and kind in {"config", "db", *EXTERNAL_KINDS} and kind not in categories,
+        draft_require(isinstance(kind, str) and kind in required_categories and kind not in categories,
                       "依賴覆蓋類型重複或無效。")
         status = item.get("status")
         draft_require(isinstance(status, str) and status in {"reviewed", "not-reviewed", "not-applicable"}, "依賴覆蓋狀態無效。")
@@ -465,14 +478,17 @@ def _validate_result(draft, manifest, context):
         if status == "reviewed" and expected:
             draft_require(any(e["repo"] == "entry" and (e["source"], e["ref"]) == final_pair for e in citations),
                        "依賴覆蓋須有最終受審版本證據。")
+        if kind == "api" and status == "reviewed":
+            draft_require(final_pair[0] == "merge-preview", "API 覆蓋須有乾淨合併預覽。")
         categories[kind] = {"kind": kind, "status": status, "reason": text(item.get("reason"), "依賴覆蓋說明"), "evidence": citations}
         resource_complete = resource_complete and status in {"reviewed", "not-applicable"}
-    draft_require(set(categories) == {"config", "db", *EXTERNAL_KINDS}, "缺少設定、DB 或外部資源類型覆蓋。")
+    missing_categories = required_categories - categories.keys()
+    draft_require(not (missing_categories - {"api"}), "缺少設定、DB 或外部資源類型覆蓋。")
+    draft_require(not missing_categories, "缺少 API 覆蓋。")
     result["dependency_coverage"] = list(categories.values())
     result["checklist"] = resource_rules.build_checklist(result)
-    for field in ("config_changes", "db_changes", "external_changes"):
-        for dependency in result[field]:
-            dependency["checklist_ids"] = [c["id"] for c in result["checklist"] if c["dependency_id"] == dependency["id"]]
+    for dependency in resource_rules.dependencies(result):
+        dependency["checklist_ids"] = [c["id"] for c in result["checklist"] if c["dependency_id"] == dependency["id"]]
     result["environment_status"] = "待人工核對" if result["checklist"] else "未驗證實際環境"
     # Complete means the documented static scope is covered, never that production is ready.
     unresolved = any(c["definition_status"] == "unknown" for c in result["config_changes"])
@@ -610,7 +626,7 @@ def static_body(body):
 
 def render_checklist(result):
     lines = [CHECKLIST_START, "### 人工核對紀錄", ""]
-    for dependency in result["config_changes"] + result["db_changes"] + result["external_changes"]:
+    for dependency in resource_rules.dependencies(result):
         lines += [f"#### [{dependency['id']}｜{dependency['name']}](#{dependency['id']})", "",
                   "| 編號 | 核對事項 | 狀態 | 核對人 | 日期 | 工單／驗證證據 | 不適用理由 |",
                   "| --- | --- | --- | --- | --- | --- | --- |"]
@@ -738,14 +754,19 @@ def _render_legacy(result, *, sectioned=False):
                           ("未執行檢查", result["tests_not_executed"])):
         lines += ["", f"**{title}**", "", *([f"- {value}" for value in values] or ["- 無紀錄。"])]
     lines += ["", "### 新增部署依賴與人工核對", ""]
-    dependencies = result["config_changes"] + result["db_changes"] + result["external_changes"]
+    dependencies = resource_rules.dependencies(result)
     for dependency in dependencies:
-        status = (CONFIG_STATUSES[dependency["definition_status"]] if "definition_status" in dependency
-                  else "待解析目標" if dependency["resolution"] == "unknown" else "已辨識目標")
+        kind = dependency["kind"]
+        if "definition_status" in dependency:
+            status = CONFIG_STATUSES[dependency["definition_status"]]
+        elif kind == "api":
+            status = "新增 API"
+        else:
+            status = "待解析目標" if dependency["resolution"] == "unknown" else "已辨識目標"
         lines += [f"<a id=\"{dependency['id']}\"></a>", "",
                   f"#### {dependency['id']}｜{dependency['name']}", "",
                   f"{dependency['description']}（{status}）",
-                  f"連線／用途：{dependency.get('connection', '入口服務設定')}。",
+                  f"連線／用途：{dependency.get('connection', '入口服務' if kind == 'api' else '入口服務設定')}。",
                   f"**上版準備**：{dependency['recommendation']}", "",
                   "**核對項**：" + "、".join(f"[{kid}](#{kid})" for kid in dependency["checklist_ids"]), ""]
     if not dependencies:

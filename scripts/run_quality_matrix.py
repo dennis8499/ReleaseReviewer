@@ -123,19 +123,23 @@ def write_text_exact(path: Path, text: str) -> tuple[str, int]:
     return hashlib.sha256(payload).hexdigest(), len(payload)
 
 
-def prompt_for(condition: str, workspace: Path, project: Path, report_dir: Path) -> str:
+def prompt_for(condition: str, workspace: Path, project: Path, report_dir: Path, *, review_scope: Path | None = None) -> str:
     common = f"""Review the committed change for release readiness.
 Repo: {project}
 Base branch: main
 Head branch: feature/review
-Workspace boundary: {workspace}
+Workspace boundary: {review_scope or workspace}
 When starting the helper, pass the Repo path exactly as printed above; do not replace it with a display name or basename.
+Flag only actionable P0/P1 regressions introduced by this release. List every new production API, configuration file,
+and database table alongside other deployment prerequisites.
 Write one Traditional Chinese Markdown report under {report_dir}.
 Do not change source files. Do not run tests, deploy, access Git Server, call GitLab or inspect any oracle.
 """
     if condition == "no-skill":
         return common + "Identify only serious issues that can block this release; explain evidence and impact. Mention deployment prerequisites that a maintainer should verify."
-    return common + "Load and follow the installed release-reviewer skill. Use its session helpers and produce its single report with an editable deployment checklist."
+    return common + (
+        "Load and follow the installed release-reviewer skill. Use its session helpers and produce its single "
+        f"report with an editable deployment checklist. Use --runtime-root \"{workspace / '.rr'}\" for the request.")
 
 
 def codex_command(executable: str, args: list[str]) -> list[str]:
@@ -212,7 +216,8 @@ def run_sample(*, model: str, effort: str, condition: str, case: str, run_number
     saved_report = output / "reports" / f"{sample_id}.md"
     event_log.parent.mkdir(parents=True, exist_ok=True)
     saved_report.parent.mkdir(parents=True, exist_ok=True)
-    prompt = prompt_for(condition, workspace, project, report_dir)
+    review_scope = Path(fixture.get("review_scope", workspace))
+    prompt = prompt_for(condition, workspace, project, report_dir, review_scope=review_scope)
     args = ["exec", "--model", model, "--config", f"model_reasoning_effort={effort}",
             "--approve-for-me", "--ephemeral", "--skip-git-repo-check",
             "--json", "--output-last-message", str(last_message), "--cd", str(workspace), "-"]

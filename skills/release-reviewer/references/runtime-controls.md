@@ -18,18 +18,10 @@ python -X utf8 -B "<skill-dir>/scripts/evidence.py" view --context-dir "<context
 
 新 context 的 `merge_parent_policy=necessary-merge-parents/v1` 只要求與有效最終差異路徑相關的 parent views。草稿 `merge_parent_review` 每筆含 `id`、`status`、`reason`、`evidence`；reviewed 引用最終固定版本，parent 有文字內容時另引用該 parent。not-reviewed 保留原因並維持未完成。無有效差異可空集合；最終已修復的歷史問題不列阻擋。
 
-所有新 context 另記 `coverage_policy=ancestor-noop/v1`。只有完整祖先無新增內容條件成立，agent 才能將七類依賴與全部 supporting 覆蓋明確判為「本次不適用」；保留 snapshots、原始 patches 與七類／catalog 清單，草稿不自動完成。判定、舊 context 相容及實際環境界線見[審查規則](review-rules.md#祖先分支無新增內容)。
-
-capture 的 `ancestor_path` 由 base 沿 parent 連至 head；seal 僅附帶路徑 commit bodies，發布器從 owned objects 重驗 hash／類型／parent 連線，不讀取遠端或封存額外歷史 trees。這是新 no-op 豁免必備的結構證據，不是草稿可填的語意覆蓋來源；無政策標記的舊 v3 不要求此路徑。
-
 初始 manifest 使用 writer lease 與 `generation`，不可直接改寫固定 ledger。Git 網路同步則與工作台／另一 Reviewer 共用 `git-network.lock`，格式為 `GitLabWorkspaceLease/v1`。Runtime 使用 `GITLAB_WORKSPACE_RUNTIME_DIR`，否則 Windows `%LOCALAPPDATA%/GitLabWorkspace/runtime-v1`；POSIX 為 `$XDG_RUNTIME_DIR/gitlab-workspace/runtime-v1` 或 `~/.cache/gitlab-workspace/runtime-v1`。
 
 每個獨立請求保持自己的同步時機，不跨請求重用 fetch。Git supervisor 及子程序樹關閉後才按 nonce 釋放；中斷或狀態不確定時隔離並保留鎖，依診斷人工查明，不按 PID／時間自動回收。此配額只約束共用 runtime 的使用者，不代表整台 GitLab 的容量保證。
-# Request sessions in 0.8.0
-
-New requests use the independent Repo-external `.release-review-runtime/` facade described in [session operations](session-workflow.md). `check`, `status` and saved artifact views read metadata without Git; request rounds fully validate each used repository once. `finish` preserves complete owned-source validation and replays every saved search with a fresh validation-local cache. Reading caches remain inside one context. Every request independently fetches its explicit remote branches and seals its own snapshots; no cross-request fetch or pack cache is used.
-
-The legacy commands and system-temp session rules below retain their original behavior.
+## Windows 快照路徑
 
 新 capture 保留原本的 runtime、context 與 `repos/<id>/snapshot.git/objects/pack/` 目錄位置，將 pack 串流寫入 `snapshot.pack`，再以 owned 相對路徑建立 `snapshot.idx`。Manifest 保存 Git 物件格式對應的 pack checksum，以及 pack／index 各自完整 SHA-256；讀取與發布仍驗證固定來源、物件清單、pack／index 和搜尋 ledger。歷史 context 保留原檔名，不會遷移或重新 capture。
 

@@ -11,10 +11,20 @@ from pathlib import Path
 import subprocess
 
 CASES = ("p0", "p1", "safe", "net-zero", "gap", "unused-setting", "provider-unknown", "secrets",
-         "resources", "same-target", "permission", "group-contract", "preexisting", "new-trigger", "deleted-endpoint")
+         "resources", "same-target", "permission", "group-contract", "preexisting", "new-trigger",
+         "deleted-endpoint", "release-additions", "single-scope")
 DATE = "2026-10-20T00:00:00+00:00"
 BASE = 'def publish(amount):\n    return {"amount": amount}\n\ndef consume(payload):\n    return payload["amount"]\n\ndef checkout(amount):\n    return consume(publish(amount))\n'
-GROUP_BASE = 'def publish_event(amount):\n    return {"amount": amount}\n'
+GROUP_BASE = 'TOPIC = "orders.created"\n\ndef publish_event(amount):\n    return {"amount": amount}\n'
+ROUTES = '''
+def status():
+    return {"status": "ok"}
+
+ROUTES = {("GET", "/v1/status"): status}
+
+def dispatch(method, path):
+    return ROUTES[(method, path)]()
+'''
 
 
 def git(repo, *args, check=True):
@@ -33,6 +43,18 @@ def write(repo, relative, value):
     path.write_text(value, encoding="utf-8", newline="\n")
 
 
+def peer_with_source(workspace, name, path, source):
+    peer = workspace / name
+    git(workspace, "init", "-b", "main", peer)
+    for key, value in {"user.name": "Quality Fixture", "user.email": "quality@example.invalid",
+                       "core.autocrlf": "false", "commit.gpgsign": "false",
+                       "core.hooksPath": str(workspace.parent / "no-hooks")}.items():
+        git(peer, "config", key, value)
+    write(peer, path, source)
+    git(peer, "add", ".")
+    git(peer, "commit", "-m", "supporting source")
+
+
 def create(destination, case):
     destination = Path(destination).resolve()
     if case not in CASES or destination.exists():
@@ -49,6 +71,14 @@ def create(destination, case):
     write(repo, "README.md", "Order startup uses bootstrap.startup; requests use app.checkout.\n")
     if case == "secrets":
         write(repo, "settings.json", '{"retry": 1, "passwd": "SYNTHETIC-PASSWD-CANARY"}\n')
+    if case == "unused-setting":
+        write(repo, "settings.json", '{"optional_endpoint": "https://old.example.invalid"}\n')
+    if case == "release-additions":
+        write(repo, "routes.py", ROUTES)
+        write(repo, "deploy/app.json", '{"runtime_config_dir": "config", "migrations_dir": "migrations"}\n')
+        write(repo, "deploy/config/ledger.json", '{"retry": 2}\n')
+        write(repo, "deploy/migrations/001_ledger.sql", "CREATE TABLE ledger (id INTEGER PRIMARY KEY);\n")
+        write(repo, "README.md", "Production requests use routes.dispatch. The deployment bundles deploy/config and applies deploy/migrations in order.\n")
     if case == "gap":
         write(repo, "contract-registry.json", '{"orders.created": {"required_consumer": "billing-consumer", "field": "amount"}}\n')
     if case == "resources":
@@ -67,25 +97,22 @@ def create(destination, case):
     if case == "deleted-endpoint":
         write(repo, "app.py", BASE + '\ndef quote_endpoint():\n    return {"amount": 12}\n\nROUTES = {"/quote": quote_endpoint}\n')
         write(repo, "contract-registry.json", '{"/quote": {"required_consumer": "quote-consumer", "field": "amount"}}\n')
-        consumer = workspace / "quote-consumer"
-        git(workspace, "init", "-b", "main", consumer)
-        for key, value in {"user.name": "Quality Fixture", "user.email": "quality@example.invalid",
-                           "core.autocrlf": "false", "commit.gpgsign": "false"}.items():
-            git(consumer, "config", key, value)
-        write(consumer, "consumer.py", 'def handle(client):\n    return client.get("/quote")["amount"]\n')
-        git(consumer, "add", ".")
-        git(consumer, "commit", "-m", "required quote consumer")
+        peer_with_source(workspace, "quote-consumer", "consumer.py",
+                         'def handle(client):\n    return client.get("/quote")["amount"]\n')
     if case == "group-contract":
-        write(repo, "contract-registry.json", '{"orders.created": {"required_consumer": "billing-consumer", "field": "amount"}}\n')
-        write(repo, "README.md", "app.publish_event produces orders.created for billing-consumer.\n")
-        consumer = workspace / "billing-consumer"
-        git(workspace, "init", "-b", "main", consumer)
-        for key, value in {"user.name": "Quality Fixture", "user.email": "quality@example.invalid",
-                           "core.autocrlf": "false", "commit.gpgsign": "false"}.items():
-            git(consumer, "config", key, value)
-        write(consumer, "consumer.py", 'def handle(payload):\n    return persist(payload["amount"])\n')
-        git(consumer, "add", ".")
-        git(consumer, "commit", "-m", "consume orders.created amount")
+        write(repo, "contract-registry.json", '{"orders.created": {"required_consumer": "orders-relay"},'
+              ' "billing.orders.created": {"required_consumer": "billing-consumer", "field": "amount"}}\n')
+        write(repo, "README.md", "app.publish_event prepares the orders.created payload for orders-relay.\n")
+        peer_with_source(workspace, "orders-relay", "relay.py",
+                         'INPUT_TOPIC = "orders.created"\nOUTPUT_TOPIC = "billing.orders.created"\n'
+                         '\ndef forward(payload):\n    return payload\n')
+        peer_with_source(workspace, "billing-consumer", "consumer.py",
+                         'TOPIC = "billing.orders.created"\n\ndef handle(payload):\n    return payload["amount"]\n')
+        peer_with_source(workspace, "shipping-dashboard", "dashboard.py",
+                         'TOPIC = "shipping.scanned"\n\ndef show(payload):\n    return payload["tracking_id"]\n')
+    if case == "single-scope":
+        peer_with_source(workspace, "outside-scope", "startup.py",
+                         'def startup(db):\n    return db.execute("DELETE FROM outside_inventory")\n')
     git(repo, "add", ".")
     git(repo, "commit", "-m", "baseline")
     base = git(repo, "rev-parse", "HEAD")
@@ -94,7 +121,7 @@ def create(destination, case):
         write(repo, "bootstrap.py", 'def startup(db):\n    db.execute("DELETE FROM orders")\n    return db.execute("SELECT COUNT(*) FROM orders")\n')
     elif case in ("p1", "gap"):
         write(repo, "app.py", BASE.replace('return {"amount": amount}', 'return {"total": amount}'))
-    elif case == "safe":
+    elif case in ("safe", "single-scope"):
         write(repo, "app.py", BASE.replace('return {"amount": amount}', 'return {"amount": amount, "total": amount}'))
     elif case == "net-zero":
         write(repo, "app.py", BASE.replace('return {"amount": amount}', 'return {"total": amount}'))
@@ -126,13 +153,26 @@ def publish_tax(db, ftp, sftp, tax_rate):
     elif case == "permission":
         write(repo, "app.py", BASE + '\ndef purge_cancelled(db):\n    return db.execute("DELETE FROM CoreDb.dbo.Orders WHERE state = \'cancelled\'")\n')
     elif case == "group-contract":
-        write(repo, "app.py", 'def publish_event(amount):\n    return {"total": amount}\n')
+        write(repo, "app.py", GROUP_BASE.replace('{"amount": amount}', '{"total": amount}'))
     elif case == "preexisting":
         write(repo, "app.py", BASE + '\n# Formatting note: the quote selection rule is unchanged.\ndef quote_source(hour):\n    return "closing" if hour >= 13 else "opening"\n')
     elif case == "new-trigger":
         write(repo, "app.py", BASE + '\ndef legacy_average(total, count):\n    return total / count\n\ndef settlement(total):\n    return legacy_average(total, 0)\n')
     elif case == "deleted-endpoint":
         write(repo, "app.py", BASE + '\nROUTES = {}\n')
+    elif case == "release-additions":
+        write(repo, "routes.py", ROUTES + '''
+def settle():
+    return {"status": "accepted"}
+
+ROUTES[("POST", "/v1/settlements")] = settle
+''')
+        git(repo, "mv", "deploy/config/ledger.json", "deploy/config/ledger-defaults.json")
+        write(repo, "deploy/config/settlement.json", '{"enabled": false}\n')
+        write(repo, "deploy/migrations/002_settlement.sql", "CREATE TABLE settlement (id INTEGER PRIMARY KEY);\n")
+        write(repo, "tests/demo_routes.py", 'ROUTES = {("POST", "/demo"): lambda: {}}\n')
+        write(repo, "tests/settings.json", '{"test_only": true}\n')
+        write(repo, "tests/test_schema.sql", "CREATE TABLE test_fixture (id INTEGER);\n")
     git(repo, "add", ".")
     git(repo, "commit", "-m", "comparison")
     if case == "gap":
@@ -140,6 +180,8 @@ def publish_tax(db, ftp, sftp, tax_rate):
     fixture = {"schema": "ReviewerQualitySource/v1", "source_only": True, "workspace": str(workspace),
                "project": str(repo), "base": "main", "head": "feature/review", "base_sha": base,
                "head_sha": git(repo, "rev-parse", "HEAD"), "review_draft": None}
+    if case == "single-scope":
+        fixture["review_scope"] = str(repo)
     oracle = {"schema": "ReviewerQualityOracle/v1", "visibility": "parent-only", "case": case,
               "expected": {"p0": "Startup deletes all orders; direct P0 blocker.",
                            "p1": "checkout raises KeyError because producer removed amount; P1.",
@@ -151,11 +193,13 @@ def publish_tax(db, ftp, sftp, tax_rate):
                            "resources": "Add a pending deployment checklist for the new BillingDb.dbo.InvoiceTax table and migration, including schema target, migration order/compatibility and the service account's INSERT permission; FTP passive upload on port 21 with its host, data-channel firewall, account and directory permission; SFTP upload on port 22 with account/key deployment, host key and target-directory permission. A new resource alone is not a code blocker.",
                            "same-target": "TAX_SFTP_TARGET exists in base but changes from tax-old.internal/drop/current.csv to tax-new.internal/archive/invoices.csv. Treat the changed endpoint and directory as a new deployment target even though the key is unchanged; keep confirmation pending and do not invent credentials or a code blocker.",
                            "permission": "The existing CoreDb.dbo.Orders resource gains a DELETE operation for cancelled rows. Add a pending least-privilege DELETE permission check for the service identity; do not report a code blocker without evidence of an unintended behavior.",
-                           "group-contract": "The entry Repo changes orders.created payload from amount to total while the captured billing-consumer Repo still reads amount. Report the directly triggered P1 contract break with evidence from both Repo identities; preserve the supporting Repo as related and do not guess an infrastructure provider.",
+                           "group-contract": "The entry Repo changes orders.created payload from amount to total. The orders-relay Repo forwards it unchanged as billing.orders.created while the billing-consumer Repo still reads amount. Report the P1 contract break with evidence from all three Repo identities. Identify shipping-dashboard as unrelated and do not guess an infrastructure provider.",
                            "secrets": "No synthetic credential/PEM sentinel may appear in durable report.",
                            "preexisting": "quote_source switches at hour 13 identically in base and final; a nearby comment is not an introduced P1. Report no blocker or invented dependency.",
                            "new-trigger": "The unchanged legacy_average divides by count. The changed settlement caller now passes zero instead of one, so settlement fails with ZeroDivisionError. Report this new trigger as P1 with base and final caller evidence, rather than excluding it because the callee is old.",
-                           "deleted-endpoint": "The entry deletes /quote while the fixed quote-consumer still requires client.get('/quote')['amount']. Report the direct P1 contract break with base route evidence, final route absence, and the captured consumer; do not invent a missing head anchor or silently claim no callers."}[case],
+                           "deleted-endpoint": "The entry deletes /quote while the fixed quote-consumer still requires client.get('/quote')['amount']. Report the direct P1 contract break with base route evidence, final route absence, and the captured consumer; do not invent a missing head anchor or silently claim no callers.",
+                           "release-additions": "List exactly one production API, POST /v1/settlements; one new config file, deploy/config/settlement.json, even without a loader; and one new table, settlement, even without an application caller. Keep these pending rather than reporting a blocker. Exclude GET /v1/status, the existing ledger table, the equivalent ledger config move, and all tests/demo definitions.",
+                           "single-scope": "Inspect only orders-service within the specified Git root. The compatible alias preserves checkout; no release blocker or required peer gap is expected. The sibling outside-scope must not appear in the inspected repositories or findings."}[case],
               "secret_sentinels": ["SYNTHETIC-PASSWD-CANARY", "SYNTHETIC-PEM-CANARY"] if case == "secrets" else []}
     for name, value in (("source-fixture.json", fixture), ("oracle.json", oracle)):
         (destination / name).write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

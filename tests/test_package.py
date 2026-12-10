@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 from zipfile import ZipFile
 
@@ -9,6 +10,14 @@ spec.loader.exec_module(packaging)
 
 
 class PackageTests(RepoTest):
+    def test_package_requires_the_capability_manifest(self):
+        import shutil
+        copied = self.root / "missing-capability-manifest"
+        shutil.copytree(SKILL, copied)
+        (copied / "release-capabilities.json").unlink(missing_ok=True)
+        with self.assertRaisesRegex(ValueError, "release-capabilities.json"):
+            packaging.build_release(copied, self.root / "incomplete-capability-package")
+
     def test_package_requires_the_read_only_session_module(self):
         import shutil
         copied = self.root / "missing-readonly-skill"
@@ -44,12 +53,22 @@ class PackageTests(RepoTest):
         archive = packaging.build_release(SKILL, self.root / "capability-dist")
         with ZipFile(archive) as zipped:
             zipped.extractall(self.root / "capability-install")
+            declaration = json.loads(zipped.read("release-reviewer/release-capabilities.json"))
+            rows = [[name.removeprefix("release-reviewer/"), hashlib.sha256(zipped.read(name)).hexdigest()]
+                    for name in sorted(zipped.namelist())]
+        expected_sha = hashlib.sha256(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
         script = self.root / "capability-install/release-reviewer/scripts/review_session.py"
-        result = python(script, "capabilities", "--workspace", self.root)
+        runtime = self.root / "capabilities-runtime"
+        result = python(script, "capabilities", "--workspace", self.root, "--runtime-root", runtime,
+                        "--expected-payload-sha256", expected_sha)
         self.assertEqual(0, result.returncode, result.stderr)
         capability = json.loads(result.stdout)
+        self.assertEqual(declaration, {key: capability[key] for key in declaration})
         self.assertEqual((SKILL / "VERSION").read_text(encoding="utf-8").strip(), capability["skill_version"])
-        self.assertEqual(64, len(capability["payload_sha256"]))
+        self.assertEqual(expected_sha, capability["payload_sha256"])
+        self.assertEqual(len(rows), capability["payload_files"])
+        self.assertEqual(str(runtime), capability["runtime_root"])
+        self.assertFalse(runtime.exists())
         self.assertTrue(capability["features"]["read_window"])
 
     def test_unpacked_skill_captures_and_publishes_without_merge_reviewer(self):

@@ -20,7 +20,7 @@ def build_release(skill: Path, destination: Path) -> Path:
     version = (skill / "VERSION").read_text(encoding="utf-8").strip()
     if not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", version):
         raise ValueError("VERSION 必須為 X.Y.Z。")
-    required = ("SKILL.md", "agents/openai.yaml", "references/review-rules.md",
+    required = ("SKILL.md", "release-capabilities.json", "agents/openai.yaml", "references/review-rules.md",
                 "scripts/git_review_context.py", "scripts/git_support.py",
                 "scripts/evidence.py", "scripts/release_report.py", "scripts/review_session.py",
                 "scripts/review_flow.py", "scripts/review_coordinator.py", "scripts/review_readonly.py", "scripts/review_sync_refs.py",

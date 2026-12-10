@@ -926,6 +926,7 @@ def view_page(root, identifier, artifact, pointer="", offset=0, page_size=100, s
 def installed_payload_identity():
     root = Path(__file__).resolve().parents[1]
     rows = []
+    declaration = None
     skip = {"__pycache__", ".pytest_cache", ".git"}
     for directory, names, files in os.walk(root, followlinks=False):
         names[:] = sorted(name for name in names if name not in skip)
@@ -939,37 +940,39 @@ def installed_payload_identity():
             if path.is_symlink() or not path.is_file():
                 raise ValueError("Installed skill payload can contain only regular files.")
             relative = path.relative_to(root).as_posix()
-            rows.append([relative, hashlib.sha256(path.read_bytes()).hexdigest()])
+            data = path.read_bytes()
+            rows.append([relative, hashlib.sha256(data).hexdigest()])
+            if relative == "release-capabilities.json":
+                declaration = data
     rows.sort(key=lambda row: row[0].encode("utf-8"))
     payload_sha = hashlib.sha256(review_runtime.canonical(rows)).hexdigest()
     version = (root / "VERSION").read_text(encoding="utf-8").strip()
-    return version, payload_sha, len(rows)
+    return version, payload_sha, len(rows), declaration
 
 
 def capabilities(workspace=None, expected_payload_sha256=None, *, runtime_root=None):
     """Report helper support using read-only local inspection only."""
-    version, payload_sha, files = installed_payload_identity()
+    version, payload_sha, files, declaration = installed_payload_identity()
     if expected_payload_sha256 is not None:
         if not re.fullmatch(r"[a-f0-9]{64}", expected_payload_sha256):
             raise ValueError("--expected-payload-sha256 must be a 64-character lowercase SHA-256.")
         if expected_payload_sha256 != payload_sha:
             raise ValueError("Installed ReleaseReviewer payload hash differs from Workbench binding.")
+    if declaration is None:
+        raise ValueError("Installed ReleaseReviewer is missing release-capabilities.json.")
+    static = json.loads(declaration)
+    if (not isinstance(static, dict)
+            or set(static) != {"schema", "tool", "prepare_evidence", "updates_schema", "shared_cache_schema", "features"}
+            or static["schema"] != "ReviewCapabilities/v1" or static["tool"] != "release-reviewer"
+            or type(static["prepare_evidence"]) is not bool or static["updates_schema"] != UPDATES_SCHEMA
+            or static["shared_cache_schema"] != "ReviewerSharedCache/v2"
+            or not isinstance(static["features"], dict) or any(type(flag) is not bool for flag in static["features"].values())):
+        raise ValueError("Installed ReleaseReviewer capability manifest is invalid.")
     paths = runtime_paths(workspace, runtime_root)
-    return {"schema": "ReviewCapabilities/v1", "tool": "release-reviewer",
-            "skill_version": version, "prepare_evidence": True,
-            "updates_schema": UPDATES_SCHEMA, "shared_cache_schema": "ReviewerSharedCache/v2",
+    return {**static, "skill_version": version,
             "payload_sha256": payload_sha, "payload_files": files,
             "runtime_root": paths["session"]["path"] or "", "runtime_paths": paths,
             "git_commands": 0, "network_commands": 0,
-            "features": {"request_id": True, "read_only_view": True, "status_summary": True,
-                         "read_window": True, "updates_file": True,
-                         "durable_review_progress": True, "phase_metrics": True,
-                         "literal_search_batch": True, "patch_encoding": True,
-                          "operation_diagnostics": True, "runtime_paths": True,
-                          "publication_retry": True, "summary_preview": True,
-                          "known_citation_bounds": True, "read_only_batch_view": True,
-                          "base_final_review": True, "launch_preflight": True,
-                          "read_only_inspection": True, "managed_paging": True, "private_ref_cleanup_retry": True},
             "observability": {"agent_tool_round_trips": None, "model_tokens": None,
                               "http_requests": None, "ssh_requests": None}}
 

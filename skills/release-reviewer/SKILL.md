@@ -25,7 +25,7 @@ python -X utf8 -B "<skill>/scripts/review_session.py" step --runtime-root "<runt
 - Group 依[契約與功能鏈](references/group-review.md)從變更前後的 API、事件、契約及資料對應搜尋候選 Repo，核對有關的直接與間接上下游。追查刪除、改名的舊消費端。必要版本或對應缺失時保存缺口。
 - 依[新增項與依賴](references/resource-checks.md)比對入口 base 全庫與乾淨合併結果，逐項列出新增正式 API、設定檔及資料表，連同其他新增部署依賴。每個草稿覆蓋項須有判斷。用[審查情境](references/review-examples.md)核對首次使用、舊行為及跨庫反例。
 
-沿用目前模型做靜態審查。專案測試、部署或環境核對按使用者的明確授權執行。保存 `ReleaseReviewDraft/v3`。支援增量更新時，每批先保存判斷及續讀進度再接續。[批次、分頁與 checkpoint](references/fast-session.md)
+沿用目前模型做靜態審查。專案測試、部署或環境核對按使用者的明確授權執行。保存 `ReleaseReviewDraft/v3`。有 `paging` 時依管理式佇列續讀，每批保存判斷與已讀頁面。[續頁與草稿引用](references/fast-session.md)
 
 ## 3. 檢查並交付
 
@@ -34,4 +34,4 @@ python -X utf8 -B "<skill>/scripts/review_session.py" check --runtime-root "<run
 python -X utf8 -B "<skill>/scripts/review_session.py" finish --runtime-root "<runtime>" --request-id "<id>"
 ~~~
 
-核對摘要與剩餘覆蓋，依診斷在同一快照[修稿](references/fast-session.md#修稿)。以 `status --summary` 核對發布收據（舊 helper 用 `status`），交付入口 Repo 的一份[繁中報告](references/report-style.md)，回覆報告連結、已確認阻擋、缺口及待核對事項。恢復、取消或清理見 [Session 操作](references/session-details.md#check-finish-and-cancel)。
+核對摘要與剩餘覆蓋，依診斷在同一快照[修稿](references/fast-session.md#修稿)。以 `status --summary` 核對發布收據（舊 helper 用 `status`），從收據回覆靜態完整性、阻擋、缺口與 Checklist 項數，附入口 Repo 的[報告連結](references/report-style.md)。恢復、取消或清理見 [Session 操作](references/session-details.md#check-finish-and-cancel)。

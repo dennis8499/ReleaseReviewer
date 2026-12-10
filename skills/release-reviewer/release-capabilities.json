@@ -1,0 +1,29 @@
+{
+  "schema": "ReviewCapabilities/v1",
+  "tool": "release-reviewer",
+  "prepare_evidence": true,
+  "updates_schema": "ReleaseReviewUpdates/v1",
+  "shared_cache_schema": "ReviewerSharedCache/v2",
+  "features": {
+    "request_id": true,
+    "read_only_view": true,
+    "status_summary": true,
+    "read_window": true,
+    "updates_file": true,
+    "durable_review_progress": true,
+    "phase_metrics": true,
+    "literal_search_batch": true,
+    "patch_encoding": true,
+    "operation_diagnostics": true,
+    "runtime_paths": true,
+    "publication_retry": true,
+    "summary_preview": true,
+    "known_citation_bounds": true,
+    "read_only_batch_view": true,
+    "base_final_review": true,
+    "launch_preflight": true,
+    "read_only_inspection": true,
+    "managed_paging": true,
+    "private_ref_cleanup_retry": true
+  }
+}

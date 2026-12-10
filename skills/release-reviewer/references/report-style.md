@@ -10,4 +10,4 @@
 4. **範圍與限制** 列明必要缺口、已執行／未執行檢查、新增部署項、下一步與展開的人工 Checklist。
 5. **技術審查紀錄** 保留完整 SHA、Diff、搜尋 ID／命中數、功能鏈及覆蓋。詳細證據收合，設定值與認證內容省略。
 
-報告的靜態正文固定於發布時。Checklist 內填核對人、日期、實際證據與不適用理由。回答提供唯一報告連結、已確認阻擋與必要缺口。使用者明確選取 Output Style 時，按其調整回覆行文。
+報告的靜態正文固定於發布時。Checklist 內填核對人、日期、實際證據與不適用理由。交付時從 `status --summary` 的 `publication.review_outcome` 取靜態完整性、阻擋數、缺口數與 Checklist 待確認數，附唯一報告連結。舊 helper 取 `status` 的 `review_outcome`，收據缺少結果時回報未知。轉述 `next_steps` 時沿用報告的「下一步」。使用者明確選取 Output Style 時，按其調整回覆行文。

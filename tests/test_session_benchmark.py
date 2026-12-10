@@ -1,16 +1,12 @@
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 import sys
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/benchmark_session.py"
-SPEC = importlib.util.spec_from_file_location("benchmark_session", SCRIPT)
-benchmark = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = benchmark
-SPEC.loader.exec_module(benchmark)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import benchmark_session as benchmark
 
 
 class SessionBenchmarkTests(unittest.TestCase):

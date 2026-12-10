@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+from benchmark_review import payload_digest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 import support
@@ -22,16 +24,6 @@ import support
 def digest(value):
     raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
-
-
-def payload_digest(skill):
-    root = Path(skill).resolve()
-    digest_value = hashlib.sha256()
-    for path in sorted(root.rglob("*")):
-        if path.is_file() and "__pycache__" not in path.parts and path.suffix not in {".pyc", ".pyo"}:
-            digest_value.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
-            digest_value.update(hashlib.sha256(path.read_bytes()).digest())
-    return digest_value.hexdigest()
 
 
 def expand_response(value, context):

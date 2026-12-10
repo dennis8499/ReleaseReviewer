@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import quality_isolation
+from benchmark_review import payload_digest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -24,15 +25,6 @@ import create_quality_fixture
 
 MODELS = {"gpt-6.1-sol": "high", "gpt-6-astra": "high", "gpt-6-luna": "max"}
 CONDITIONS = ("no-skill", "baseline", "candidate")
-
-
-def digest(path: Path) -> str:
-    value = hashlib.sha256()
-    for item in sorted(path.rglob("*")):
-        if item.is_file() and "__pycache__" not in item.parts and item.suffix not in {".pyc", ".pyo"}:
-            value.update(item.relative_to(path).as_posix().encode("utf-8") + b"\0")
-            value.update(hashlib.sha256(item.read_bytes()).digest())
-    return value.hexdigest()
 
 
 def redact(raw: str, sentinels: list[str]) -> tuple[str, bool]:
@@ -208,7 +200,7 @@ def run_sample(*, model: str, effort: str, condition: str, case: str, run_number
         installed = workspace / ".agents" / "skills" / "release-reviewer"
         shutil.copytree(source, installed)
     report_dir = project / "review-reports"
-    installed_hash = digest(installed) if installed else None
+    installed_hash = payload_digest(installed) if installed else None
     report_dir.mkdir(exist_ok=True)
     last_message = workspace / ".quality-matrix-last-message.txt"
     event_log = output / "events" / f"{sample_id}.jsonl"
@@ -259,7 +251,7 @@ def run_sample(*, model: str, effort: str, condition: str, case: str, run_number
         pending_stage = None
         if not isolation["proven"]:
             raise ValueError("Skill inventory or profile changed during the review.")
-        if installed is not None and digest(installed) != installed_hash:
+        if installed is not None and payload_digest(installed) != installed_hash:
             raise ValueError("Installed skill payload changed during the review.")
     except Exception as exc:
         if pending_stage == "isolation":
@@ -330,7 +322,7 @@ def run_sample(*, model: str, effort: str, condition: str, case: str, run_number
               "global_skill_isolation": "proven" if isolation.get("proven") else "not proven",
               "isolation_seconds": isolation_seconds, "review_process_seconds": process_seconds,
               "installed_skill_sha256": installed_hash,
-              "installed_skill_sha256_after": digest(installed) if installed else None,
+              "installed_skill_sha256_after": payload_digest(installed) if installed else None,
               "signals": {key: bool(key in report_text_lower) for key in ("p0", "p1", "checklist", "ftp", "sftp", "kafka")}}
     last_message.unlink(missing_ok=True)
     return result
@@ -378,8 +370,8 @@ def main() -> int:
                 "acceptance_complete": False,
                 "models": {model: MODELS[model] for model in models}, "conditions": conditions,
                 "cases": cases, "runs_per_cell": args.runs, "seed": args.seed,
-                "codex_cli": Path(args.codex.replace("\\", "/")).name, "baseline_skill_sha256": digest(baseline),
-                "candidate_skill_sha256": digest(candidate),
+                "codex_cli": Path(args.codex.replace("\\", "/")).name,
+                "baseline_skill_sha256": payload_digest(baseline), "candidate_skill_sha256": payload_digest(candidate),
                 "baseline_skill_version": (baseline / "VERSION").read_text(encoding="utf-8-sig").strip(),
                 "candidate_skill_version": (candidate / "VERSION").read_text(encoding="utf-8-sig").strip(),
                 "no_skill_isolation_proven": False,

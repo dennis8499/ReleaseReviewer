@@ -21,6 +21,25 @@ python -X utf8 -B "<skill-dir>/scripts/evidence.py" view --context-dir "<context
 初始 manifest 使用 writer lease 與 `generation`，不可直接改寫固定 ledger。Git 網路同步則與工作台／另一 Reviewer 共用 `git-network.lock`，格式為 `GitLabWorkspaceLease/v1`。Runtime 使用 `GITLAB_WORKSPACE_RUNTIME_DIR`，否則 Windows `%LOCALAPPDATA%/GitLabWorkspace/runtime-v1`；POSIX 為 `$XDG_RUNTIME_DIR/gitlab-workspace/runtime-v1` 或 `~/.cache/gitlab-workspace/runtime-v1`。
 
 每個獨立請求保持自己的同步時機，不跨請求重用 fetch。Git supervisor 及子程序樹關閉後才按 nonce 釋放；中斷或狀態不確定時隔離並保留鎖，依診斷人工查明，不按 PID／時間自動回收。此配額只約束共用 runtime 的使用者，不代表整台 GitLab 的容量保證。
+
+## Workbench 執行環境
+
+明確遠端分支透過 `GITLAB_WORKSPACE_RUNTIME_DIR` 使用共用 Git 配額。Session runtime 由 ReleaseReviewer 的 `--runtime-root` 指定。Group 經 runner 啟動時，先把工作台提供的共用路徑傳給子程序。
+
+```powershell
+$releaseSharedRuntime = "<工作台提供的可寫共用 runtime>"
+$releaseSessionRuntime = "<所有 Git Repo 外的 Release session runtime>"
+$releasePreviousNetworkRuntime = $env:GITLAB_WORKSPACE_RUNTIME_DIR
+try {
+    $env:GITLAB_WORKSPACE_RUNTIME_DIR = $releaseSharedRuntime
+    python -X utf8 -B "<runner.py>" --runtime-root $releaseSharedRuntime -- python -X utf8 -B "<skill>/scripts/review_session.py" start --workspace "<workspace>" --project "<Repo>" --base "<base>" --head "<head>" --runtime-root $releaseSessionRuntime
+} finally {
+    [Environment]::SetEnvironmentVariable("GITLAB_WORKSPACE_RUNTIME_DIR", $releasePreviousNetworkRuntime, "Process")
+}
+```
+
+擷取前若 Git 回報 `dubious ownership`，保存最初的診斷並確認該 Repo 確實屬於宣告範圍。只對本次 helper 程序追加 `GIT_CONFIG_KEY_n=safe.directory` 與 `GIT_CONFIG_VALUE_n=<exact-path>`，保留既有條目並調整 `GIT_CONFIG_COUNT`。完成遠端同步或來源封存後，沿用記錄的版本及缺口。
+
 ## Windows 快照路徑
 
 新 capture 保留原本的 runtime、context 與 `repos/<id>/snapshot.git/objects/pack/` 目錄位置，將 pack 串流寫入 `snapshot.pack`，再以 owned 相對路徑建立 `snapshot.idx`。Manifest 保存 Git 物件格式對應的 pack checksum，以及 pack／index 各自完整 SHA-256；讀取與發布仍驗證固定來源、物件清單、pack／index 和搜尋 ledger。歷史 context 保留原檔名，不會遷移或重新 capture。

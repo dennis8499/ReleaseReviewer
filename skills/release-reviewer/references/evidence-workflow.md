@@ -73,6 +73,4 @@ python -X utf8 -B "<skill-dir>/scripts/evidence.py" view --context-dir "<context
 
 ## Session windows and efficient request files
 
-When `features.read_window` is true, the session facade accepts `read-window` with `line_start >= 1` and `line_count` from 1 through 1000. Otherwise keep using strict `read`. It returns the actual line range, total lines, and a next-window cursor; a request beyond EOF returns an empty window. Keep legacy `read` bounds strict. When `features.literal_search_batch` is true, consecutive case-sensitive literal searches for the same Repo/source/ref can share a Git grep call while retaining one result and search ID per query.
-
-Write every request file as a UTF-8 JSON array, including a single operation, then create it and call `step` in the same shell invocation. See [session workflow](session-workflow.md) for the ready-to-run PowerShell form, revisioned draft updates, read-only status/view, and recovery behavior.
+Use the [batch request procedure](fast-session.md#批次證據操作) for a PowerShell example and the [ordered rounds reference](session-details.md#ordered-rounds) for read bounds, checkpoints and partial failures.

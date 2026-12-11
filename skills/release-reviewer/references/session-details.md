@@ -4,25 +4,17 @@ Use the request facade for new reviews. The original `git_review_context.py`, `e
 
 ## Start and resume
 
-```powershell
-python -X utf8 -B "<skill>/scripts/review_session.py" start --workspace "<group>" --project "<repo>" --base "main" --head "feature"
-```
-
-Supply `--workspace-file` for a declared saved workspace. Group requests default to `.release-review-runtime/` outside all repositories. A workspace that is itself a Git repository needs `--runtime-root` outside every Git root. Keep the returned `request_id`, `runtime_root`, `context_dir`, `draft_path` and `files` paths. An optional `--request-id` is 32 lowercase hexadecimal characters; repeating it with identical inputs resumes that request, while different inputs are rejected. Workbench prompts carry a generated ID; retries retain it and a requested resync gets a new ID.
+See [start and freeze](session-workflow.md#start-and-freeze) for the entry and workspace inputs. Group requests default to `.release-review-runtime/` outside all repositories. An optional `--request-id` is 32 lowercase hexadecimal characters. Reuse it with identical inputs to resume a request. A resync or a change of inputs uses a new ID.
 
 The runtime marker is `.release-reviewer-runtime.json`, schema `ReleaseReviewRuntime/v1`. Each `jobs/<id>.json` uses `ReleaseReviewSession/v1`. New contexts use an owned `release-reviewer-session/v2` marker under `sessions/<id>/`; legacy v1 sessions retain their system-temp boundary. This runtime belongs only to Release Reviewer. Each request fetches its explicit remote branches and seals its own snapshots. `--refresh` and `--auth-scope` are accepted for workbench routing; they do not enable a shared fetch or pack cache.
 
 `network_activity` counts fetch Git commands and requested/synced refs. `network_log` records why sync was requested, its phase and each remote's attempted and successful fetch count, including failures. Local branches record `local-branches` and no fetches; HTTP and SSH request counts are `null` when not observed, not inferred from Git commands. Status and same-request retries retain the original log without another sync.
 
-`start` prepares the unfinished `ReleaseReviewDraft/v3` draft and worklist, preserves all seven dependency categories, and freezes the entry and supporting identities. `status` returns the request state, original paths, checkpoints and metadata diagnostics after conversation compaction.
+`start` prepares the unfinished `ReleaseReviewDraft/v3` draft and worklist with the applicable dependency categories and freezes the entry and supporting identities. `status` returns the request state, original paths, checkpoints and metadata diagnostics after conversation compaction.
 
 ## Ordered rounds
 
-Save a UTF-8 JSON array and invoke. A one-operation file is still `[ { ... } ]`; do not put a large request body or draft in argv. PowerShell can write the file and call step in the same shell invocation:
-
-```powershell
-python -X utf8 -B "<skill>/scripts/review_session.py" step --runtime-root "<runtime>" --request-id "<id>" --requests-file "<context>/round-1.json"
-```
+Use the [batch request procedure](fast-session.md#批次證據操作) to submit an ordered UTF-8 operation array. This example reads the entry instructions, a changed file and search results from both the entry base and a supporting Repo.
 
 ```json
 [
@@ -33,23 +25,11 @@ python -X utf8 -B "<skill>/scripts/review_session.py" step --runtime-root "<runt
 ]
 ```
 
-```powershell
-$requestsFile = Join-Path $context "round-2.json"
-$json = @'
-[
-  {"id":"billing-base","op":"search","source":"base","query":"BillingDb"},
-  {"id":"service-window","op":"read-window","source":"head","path":"src/service.py","line_start":1,"line_count":80}
-]
-'@
-[System.IO.File]::WriteAllText($requestsFile, $json, [System.Text.UTF8Encoding]::new($false))
-python -X utf8 -B $script step --runtime-root $runtime --request-id $requestId --requests-file $requestsFile --response-format auto
-```
-
 For the initial reads use `step --worklist <context>/review-worklist.json --response-format auto`. The helper derives stable operation IDs from each complete worklist request; repeating the same worklist reuses checkpoints. `--worklist` and `--requests-file` are mutually exclusive. The worklist retains all parent-view metadata, but initially reads only `required_merge_views`; other captured parents remain available for follow-up. For later rounds save the ordered operations above. Reads support inclusive line bounds; supporting sources use the fixed catalog Repo ID and `source="supporting"`. Merge-parent reads include its captured full `ref`. `list` returns fixed paths, `patch` accepts `diff.patch`, `release.patch` or `merge-output.txt`. `instructions` returns the entry's final clean merge-preview tree (or head if no preview) or the supporting Repo's captured HEAD; apply root and nested instructions only to their applicable paths. Workspace-ancestor instructions are separate frozen files; the mutable Repo worktree cannot replace fixed Repo instructions.
 
 `read-window` accepts `line_start >= 1` and `1 <= line_count <= 1000`. It returns the actual `line_count`, `line_end`, `total_lines`, `content_sha256`, `requested_line_count`, and `next_line_start`/`next_window`; the window is shortened at EOF. A start beyond EOF returns an empty `lines` array with no next cursor. Existing `read` line bounds stay strict and inclusive. Consecutive case-sensitive literal searches that share Repo, source and ref can be sent together; the helper uses one multi-pattern Git grep call and still records each query separately. `ignore_case=true` uses the existing path.
 
-When supported, use `step --updates-file <file>` with a UTF-8 `ReleaseReviewUpdates/v1` document no larger than 1 MiB. It contains this `request_id`, `expected_revision`, unique `update_id`, `draft_updates` JSON pointer/value pairs, and optional progress fields `read_evidence_ids`, `unread_cursor`, `excluded_questions`, and `next_action`; saved progress is capped at 256 KiB. Draft updates commit atomically before the evidence batch. If an operation later fails, the update remains saved with the successful operation prefix. Repeating an identical update ID and content returns the previous revision; changed content requires a new ID and current revision. A conflict points to `/expected_revision`; reload status, merge deliberately, and do not overwrite a newer draft. Progress tracks reading and next actions; it does not mark coverage or semantic findings reviewed automatically.
+The [draft update request](fast-session.md#保存判斷與進度) accepts a UTF-8 file up to 1 MiB and saves up to 256 KiB of progress. An evidence failure retains the committed draft update and the successful operation prefix. A revision conflict points to `/expected_revision`.
 
 Each new context records the full start validation and binds its source description, directory inventory and every snapshot file hash to the request. Each round checks that receipt against the complete contents and structure of each used Repo, once per Repo, before reusing the prior structural validation. Added loose objects, changed controls, source descriptors, pack or index are terminal damage. Older contexts without the policy perform the original full validation. Successful IDs are checkpoints: identical input returns the saved artifact and does not append another logical result. A failed operation has no checkpoint and may be corrected under its original ID. `complete=false`, `next_index` and the valid prefix identify what remains. Changing an already successful ID's input is an error; use a new ID for new work.
 

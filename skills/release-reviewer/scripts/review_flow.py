@@ -870,8 +870,7 @@ def status_summary(root, identifier):
     if context.exists() and job["state"] in ("ready", "reviewing", "validating"):
         manifest = ev.load_manifest(context, full=False)
         worklist = coordination.read_json(context / "review-worklist.json")
-        operation_ids = {"worklist-" + coordination.digest({"op": request.get("action"),
-                         **{key: value for key, value in request.items() if key != "action"}})
+        operation_ids = {_worklist_operation(request)["id"]
                          for request in worklist.get("requests", []) if isinstance(request, dict)}
         checkpoints = manifest.get("operations", {})
         completed = len(checkpoints)
@@ -1429,6 +1428,12 @@ def compact(value, context, *, force=False):
     return summary
 
 
+def _worklist_operation(request):
+    operation = {"op": request.get("action"), **{key: value for key, value in request.items() if key != "action"}}
+    operation["id"] = "worklist-" + coordination.digest(operation)
+    return operation
+
+
 def worklist_operations(path):
     """Map unchanged worklist requests to repeatable, content-derived IDs."""
     import evidence as ev
@@ -1436,9 +1441,7 @@ def worklist_operations(path):
     result = []
     for request in requests:
         ev.require(isinstance(request, dict), "worklist request must be an object")
-        operation = {"op": request.get("action"), **{k: v for k, v in request.items() if k != "action"}}
-        operation["id"] = "worklist-" + coordination.digest(operation)
-        result.append(operation)
+        result.append(_worklist_operation(request))
     return result
 
 

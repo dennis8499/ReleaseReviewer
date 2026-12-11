@@ -20,7 +20,7 @@ $json = @'
 python -X utf8 -B $script step --runtime-root $runtime --request-id $requestId --requests-file $requestsFile --response-format auto
 ```
 
-不要將大型 requests、草稿或 Base64 內容放在命令列。`read` 的嚴格行範圍維持原契約；`read-window` 用起始行和筆數，回傳實際行段、全文行數與下一段游標，檔尾會自動截短。只批次連續、同 Repo／source／ref 的大小寫敏感 literal searches；大小寫忽略查詢沿用逐筆搜尋。
+用檔案傳遞大型 requests、草稿或 Base64 內容。`read-window` 用起始行和筆數，回傳實際行段、全文行數與下一段游標，檔尾自動截短。`features.literal_search_batch` 啟用時，連續且同 Repo／source／ref 的大小寫敏感字面搜尋會共用一次 Git grep，各自回傳結果與搜尋 ID。大小寫忽略查詢沿用逐筆搜尋。[行範圍與批次限制](session-details.md#ordered-rounds)
 
 ## 保存判斷與進度
 
@@ -45,7 +45,7 @@ python -X utf8 -B $script step --runtime-root $runtime --request-id $requestId -
 }
 ```
 
-將更新檔存成 UTF-8，再與下一批 `--requests-file` 一起傳給 step。草稿先原子保存；後續證據操作失敗時保留已提交判斷。相同 update ID 和內容可安全重試；內容改變須提高 revision 並使用新 ID。Revision 衝突時先讀狀態並合併修改，不可覆寫較新的草稿。`read_evidence_ids` 只記已讀證據；只有明確語意判斷可把 draft 項目標記為 reviewed。
+將更新檔存成 UTF-8，以 `step --updates-file` 單獨保存或搭配下一批 `--requests-file`。草稿在證據操作前原子保存。相同 update ID 和內容可安全重試。調整內容時以目前 revision 和新 update ID 提交。Revision 衝突時先讀狀態，將修改合併到最新草稿。`read_evidence_ids` 只記已讀證據。完成語意判斷後才把草稿項目標記為 reviewed。
 
 ## 唯讀恢復
 

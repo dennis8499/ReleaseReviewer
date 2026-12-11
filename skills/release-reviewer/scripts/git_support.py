@@ -214,6 +214,18 @@ def capture_diagnostic(exc: Exception) -> dict[str, Any]:
             **({"git_coordination": exc.git_coordination} if hasattr(exc, "git_coordination") else {})}
 
 
+def _git_environment(env: Mapping[str, str] | None, *, allow_transport: bool = False) -> dict[str, str]:
+    command_env = os.environ.copy()
+    if env:
+        command_env.update(env)
+    command_env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0",
+                       GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
+    if not allow_transport:
+        # Deny implicit transports on Git versions that ignore GIT_NO_LAZY_FETCH.
+        command_env["GIT_ALLOW_PROTOCOL"] = ""
+    return command_env
+
+
 def run_git(
     repo: Path,
     args: Sequence[str],
@@ -228,20 +240,12 @@ def run_git(
     active = review_coordinator.ACTIVE.get()
     if active:
         active.check()
-    command_env = os.environ.copy()
-    if env:
-        command_env.update(env)
-    command_env["GIT_OPTIONAL_LOCKS"] = "0"
-    command_env["GIT_TERMINAL_PROMPT"] = "0"
-    command_env["GIT_NO_LAZY_FETCH"] = "1"
-    command_env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    if not (args and args[0] == "fetch"):
-        # Older Git ignores GIT_NO_LAZY_FETCH; deny implicit transports too.
-        command_env["GIT_ALLOW_PROTOCOL"] = ""
+    fetching = bool(args and args[0] == "fetch")
+    command_env = _git_environment(env, allow_transport=fetching)
     started = time.perf_counter()
     output_start = output_file.tell() if output_file is not None else 0
     try:
-        runner = git_network_lease.run if args and args[0] == "fetch" else subprocess.run
+        runner = git_network_lease.run if fetching else subprocess.run
         completed = runner(
             ["git", "-C", str(repo), *args],
             input=input_bytes,
@@ -272,15 +276,7 @@ def run_git(
 
 
 def local_git_environment(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    command_env = os.environ.copy()
-    if env:
-        command_env.update(env)
-    command_env["GIT_OPTIONAL_LOCKS"] = "0"
-    command_env["GIT_TERMINAL_PROMPT"] = "0"
-    command_env["GIT_NO_LAZY_FETCH"] = "1"
-    command_env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    command_env["GIT_ALLOW_PROTOCOL"] = ""
-    return command_env
+    return _git_environment(env)
 
 
 def run_git_capture(
@@ -324,19 +320,13 @@ def run_git_capture(
 
 
 def git_ok(repo: Path, args: Sequence[str]) -> bool:
-    command_env = os.environ.copy()
-    command_env["GIT_OPTIONAL_LOCKS"] = "0"
-    command_env["GIT_TERMINAL_PROMPT"] = "0"
-    command_env["GIT_NO_LAZY_FETCH"] = "1"
-    command_env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    command_env["GIT_ALLOW_PROTOCOL"] = ""
     try:
         completed = subprocess.run(
             ["git", "-C", str(repo), *args],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
-            env=command_env,
+            env=local_git_environment(),
             timeout=GIT_TIMEOUT_SECONDS.get(),
         )
     except subprocess.TimeoutExpired as exc:
@@ -364,29 +354,29 @@ def safe_relative_git_path(value: str) -> bool:
     )
 
 
+def _json_string_end(text: str, start: int) -> int:
+    end = start + 1
+    while end < len(text):
+        char = text[end]
+        end += 1
+        if char == '"':
+            return end
+        if char == "\\":
+            end += 1
+    return len(text)
+
+
 def strip_jsonc(text: str) -> str:
     """Remove JSONC comments without treating URL text as a comment."""
     output: list[str] = []
-    in_string = False
-    escaped = False
     index = 0
     while index < len(text):
         char = text[index]
         next_char = text[index + 1] if index + 1 < len(text) else ""
-        if in_string:
-            output.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            index += 1
-            continue
         if char == '"':
-            in_string = True
-            output.append(char)
-            index += 1
+            end = _json_string_end(text, index)
+            output.append(text[index:end])
+            index = end
             continue
         if char == "/" and next_char == "/":
             index += 2
@@ -407,25 +397,13 @@ def strip_jsonc(text: str) -> str:
 def strip_trailing_commas(text: str) -> str:
     """Accept the trailing commas allowed by VS Code JSONC files."""
     output: list[str] = []
-    in_string = False
-    escaped = False
     index = 0
     while index < len(text):
         char = text[index]
-        if in_string:
-            output.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            index += 1
-            continue
         if char == '"':
-            in_string = True
-            output.append(char)
-            index += 1
+            end = _json_string_end(text, index)
+            output.append(text[index:end])
+            index = end
             continue
         if char == ",":
             lookahead = index + 1

@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
-"""Record CI provenance and promote exact, fully validated GitHub artifacts.
-
-This file is copied byte-for-byte to the five repositories. It has no runtime
-dependency on another repository and never accepts PR or local test evidence.
-"""
+"""Record this project’s CI provenance and promote its exact validated artifacts."""
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import hashlib
 import io
-import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -26,19 +21,10 @@ import zipfile
 SCHEMA = "release-ci-proof/v1"
 MAX_AGE = dt.timedelta(days=7)
 NUMERIC = r"(?:0|[1-9][0-9]*)"
-PRERELEASE_ID = r"(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
-BUILD_ID = r"[0-9A-Za-z-]+"
-SEMVER = re.compile(rf"{NUMERIC}\.{NUMERIC}\.{NUMERIC}(?:-({PRERELEASE_ID}(?:\.{PRERELEASE_ID})*))?(?:\+({BUILD_ID}(?:\.{BUILD_ID})*))?")
+PRODUCT = "ReleaseReviewer"
 SPECS = {
-    "GitlabWorkSpace": {"workflow": "release.yml", "version": "package.json", "canonical": "windows-py3.11-stable",
-        "cells": {"windows-py3.11-1.90.0": ["Windows", "3.11"],
-                  "windows-py3.11-stable": ["Windows", "3.11"], "windows-py3.14-stable": ["Windows", "3.14"]}},
-    "MergeReviewer": {"workflow": "ci.yml", "version": "skills/merge-reviewer/VERSION", "canonical": "windows-py3.14",
+    PRODUCT: {"workflow": "ci.yml", "version": "skills/release-reviewer/VERSION", "canonical": "windows-py3.14",
         "cells": {f"windows-py{py}": ["Windows", py] for py in ("3.10", "3.14")}},
-    "ReleaseReviewer": {"workflow": "ci.yml", "version": "skills/release-reviewer/VERSION", "canonical": "windows-py3.14",
-        "cells": {f"windows-py{py}": ["Windows", py] for py in ("3.10", "3.14")}},
-    "code-base-llm-wiki": {"workflow": "release.yml", "version": "VERSION", "canonical": "windows-py3.14",
-        "cells": {"windows-py3.11": ["Windows", "3.11"], "windows-py3.14": ["Windows", "3.14"]}},
 }
 
 
@@ -84,22 +70,9 @@ def tool_version(root, command):
 
 
 def runtime_details(root, repository):
-    name, _ = config(repository)
+    config(repository)
     details = {"git": tool_version(root, ["git", "--version"]), "node": tool_version(root, ["node", "--version"]),
                "python": platform.python_version(), "packages": {}, "fixed_dependencies": {}}
-    if name == "MergeReviewer":
-        for package in ("behave", "PyYAML"):
-            try:
-                details["packages"][package] = importlib.metadata.version(package)
-            except importlib.metadata.PackageNotFoundError:
-                details["packages"][package] = None
-    if name == "GitlabWorkSpace":
-        filename = root / ".gitlab-workspace-validation/ci/extension-host.json"
-        require(filename.is_file(), "Missing actual VS Code host preflight metadata")
-        host = json.loads(filename.read_text(encoding="utf-8"))
-        require(host.get("schema") == "gitlab-workspace-extension-host/v1", "Invalid VS Code host metadata")
-        details["vscode"] = {"requested": host["requested"], "version": host["version"]}
-        require(host["requested"] == os.environ.get("VSCODE_TEST_VERSION"), "VS Code preflight request differs from matrix")
     return details
 
 
@@ -110,36 +83,24 @@ def config(repository):
     return name, SPECS[name]
 
 
-def validate_workspace_versions(manifest, lock):
-    locked = lock.get("packages", {}).get("", {})
-    require(lock.get("version") == locked.get("version") == manifest.get("version"), "Workspace manifest/lock versions differ")
-    require(lock.get("name") == locked.get("name") == manifest.get("name"), "Workspace manifest/lock names differ")
-
-
 def validate_version(repository, version):
-    name, _ = config(repository)
-    if name == "GitlabWorkSpace":
-        require(isinstance(version, str) and SEMVER.fullmatch(version), "Workspace version must use valid SemVer")
-    else:
-        require(isinstance(version, str) and re.fullmatch(rf"{NUMERIC}\.{NUMERIC}\.{NUMERIC}", version), "Stable X.Y.Z version required")
+    config(repository)
+    require(isinstance(version, str) and re.fullmatch(rf"{NUMERIC}\.{NUMERIC}\.{NUMERIC}", version), "Stable X.Y.Z version required")
     return version
 
 
 def release_is_prerelease(repository, version):
     validate_version(repository, version)
-    return config(repository)[0] == "GitlabWorkSpace" and (version == "0.1.0" or SEMVER.fullmatch(version)[1] is not None)
+    return False
 
 
 def identity(root, repository):
-    name, spec = config(repository)
+    _, spec = config(repository)
     sha = git(root, "rev-parse", "HEAD")
     require(bool(re.fullmatch(r"[0-9a-f]{40}", sha)), "Invalid source SHA")
     paths = [".github/workflows/" + spec["workflow"], "scripts/release_ci.py"]
     paths += [p for p in ("package-lock.json", "requirements-dev.txt", "requirements-dev.lock") if (root / p).is_file()]
-    version_text = (root / spec["version"]).read_text(encoding="utf-8").strip()
-    version = json.loads(version_text)["version"] if spec["version"].endswith(".json") else version_text
-    if name == "GitlabWorkSpace":
-        validate_workspace_versions(json.loads(git_blob(root, "package.json")), json.loads(git_blob(root, "package-lock.json")))
+    version = (root / spec["version"]).read_text(encoding="utf-8").strip()
     validate_version(repository, version)
     return {"repository": repository, "sha": sha, "tree": git(root, "rev-parse", "HEAD^{tree}"),
             "version": version, "workflow": ".github/workflows/" + spec["workflow"],
@@ -148,13 +109,8 @@ def identity(root, repository):
 
 
 def asset_names(repository, version):
-    name, _ = config(repository)
-    return {
-        "GitlabWorkSpace": [f"gitlab-workspace-{version}.vsix", f"gitlab-workspace-kit-{version}.zip", "SHA256SUMS"],
-        "MergeReviewer": [f"merge-reviewer-{version}.zip"],
-        "ReleaseReviewer": [f"release-reviewer-{version}.zip", f"release-reviewer-{version}.zip.sha256"],
-        "code-base-llm-wiki": ["codebase-llm-wiki-codex.zip", "codebase-llm-wiki-copilot.zip", "update-manifest.json", "SHA256SUMS"],
-    }[name]
+    config(repository)
+    return [f"release-reviewer-{version}.zip", f"release-reviewer-{version}.zip.sha256"]
 
 
 def validate_checksums(files):

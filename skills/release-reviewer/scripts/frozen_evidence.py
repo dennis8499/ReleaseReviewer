@@ -116,10 +116,7 @@ def repository(context: Path, record: dict) -> Path:
 
 def environment(context: Path, record: dict) -> dict:
     path = repository(context, record)
-    result = dict(os.environ)
-    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
-                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
-        result.pop(key, None)
+    result = git.local_git_environment()
     result.update(GIT_DIR=str(path), GIT_COMMON_DIR=str(path), GIT_OBJECT_DIRECTORY=str(path / "objects"),
                   GIT_ALTERNATE_OBJECT_DIRECTORIES="", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1",
                   GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="")

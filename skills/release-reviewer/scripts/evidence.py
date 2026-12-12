@@ -19,6 +19,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import review_session
 import frozen_evidence
+import git_support as git
 import review_runtime
 
 SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -170,10 +171,9 @@ def source_version(manifest: dict, context: Path, source: str, ref: str | None =
     require(manifest.get("snapshot_policy") is not None or selected.get("snapshot") is None,
             "自足快照不能降級為可變來源。")
     require((selected["id"] == "entry") == (source != "supporting"), "證據來源與 Repo 角色不符。")
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
-    # Do not inherit an unrelated session's alternate Git object store.
-    for key in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
-        env.pop(key, None)
+    # Legacy evidence also belongs to the selected repository, not to a
+    # repository/index inherited from the process that launched the review.
+    env = git.local_git_environment()
     fixed = {"base": manifest["base_sha"], "head": manifest["head_sha"],
              "merge-base": manifest.get("merge_base")}
     objects = None
@@ -228,7 +228,7 @@ def command(manifest: dict, args: list[str], *, env=None, acceptable=(0,), input
     timeout = manifest.get("git_timeout", 180.0)
     require(isinstance(timeout, (int, float)) and math.isfinite(timeout) and timeout > 0, "Git 逾時無效。")
     location = env["GIT_DIR"] if env and manifest.get("snapshot_policy") is not None else manifest["repo"]
-    command_env = dict(env) if env else {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    command_env = dict(env) if env else git.local_git_environment()
     command_env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     metrics = _METRICS.get()
     began = time.perf_counter()

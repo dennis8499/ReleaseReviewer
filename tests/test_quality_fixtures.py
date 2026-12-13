@@ -10,6 +10,19 @@ spec.loader.exec_module(quality)
 
 
 class QualityFixtureTests(unittest.TestCase):
+    def test_holdout_boundary_and_control(self):
+        with tempfile.TemporaryDirectory() as root:
+            for case in quality.HOLDOUT_CASES:
+                fixture = quality.create(Path(root) / case, case)
+                project = Path(fixture["project"])
+                for ref in ("main", "feature/review"):
+                    code = {}
+                    exec(quality.git(project, "show", ref + ":expiry.py"), code)
+                    self.assertEqual(case == "holdout-expiry" and ref == "feature/review",
+                                     code["available"](100, 100))
+                    self.assertTrue(code["available"](99, 100))
+                    self.assertFalse(code["available"](101, 100))
+
     def test_canaries_have_real_failures_safe_controls_and_parent_only_oracles(self):
         with tempfile.TemporaryDirectory(prefix="review-quality-seeds-") as temporary:
             root = Path(temporary)

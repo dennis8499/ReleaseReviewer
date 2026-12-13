@@ -88,6 +88,32 @@ class QualityMatrixJobTests(unittest.TestCase):
         self.assertIn("<LOCAL_PATH>", sanitized)
         self.assertIn("https://developers.openai.com/blog/custom-code-review-rules-for-codex", sanitized)
 
+    def test_short_username_keeps_source_and_checklist_intact(self):
+        for username in ("Ed", "Li"):
+            home = Path("C:/Users") / username
+            with self.subTest(username=username), patch.object(Path, "home", return_value=home):
+                nested = json.dumps({"event": json.dumps({"owner": username})})
+                events = run_quality_matrix.redact_local_paths(nested)
+                self.assertEqual("<USER>", json.loads(json.loads(events)["event"])["owner"])
+                self.assertEqual("user=<USER>&next=ok", run_quality_matrix.redact_local_paths(
+                    f"user={username}&next=ok"))
+                raw = ("# orders-service billing captured\n" + str(home / "repo") +
+                       "\n<!-- release-checklist:start -->\nmanual\n<!-- release-checklist:end -->\n")
+                source = {"base_sha": "ed"*20, "head_sha": "c"*40, "peers": {"billing": "d"*40}}
+                metadata = {"base_sha": source["base_sha"], "head_sha": source["head_sha"],
+                            "static_body_sha256": "a"*64, "repo": str(home / "repo"),
+                            "repositories": [{"id": "entry", "name": "orders-service"},
+                                {"name": "billing", "ref": "d"*40, "status": "captured", "path": str(home / "peer")}]}
+                raw += "<!-- release-review-report:" + base64.b64encode(json.dumps(metadata).encode()).decode() + " -->"
+                sanitized = run_quality_matrix.redact_report_paths(raw)
+                self.assertIn("orders-service billing captured", sanitized)
+                self.assertNotIn(str(home), sanitized)
+                self.assertEqual(source, run_quality_matrix.reported_source(sanitized))
+                saved = json.loads(base64.b64decode(sanitized.split("release-review-report:")[1].split(" -->")[0]))
+                self.assertNotIn(str(home), str(saved["repositories"][1]["path"]))
+                self.assertEqual(run_quality_matrix._static_report_body(sanitized.split("<!-- release-review-report:")[0]),
+                                 sanitized.split("<!-- release-checklist:start -->")[0] + "\n")
+
     def test_report_path_redaction_recomputes_static_integrity_metadata(self):
         body = ("# 上版檢查\n\nRepo: C:\\Users\\reviewer\\OneDrive\\project\n\n"
                 "<!-- release-checklist:start -->\n| K-001 | 待確認 |\n"

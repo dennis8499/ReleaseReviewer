@@ -16,6 +16,7 @@ import time
 import uuid
 
 import git_network_lease
+from review_redaction import redact
 
 ACTIVE = ContextVar("review_coordination", default=None)
 RUNTIME_SCHEMA = "ReleaseReviewRuntime/v1"
@@ -58,7 +59,7 @@ def atomic(path, value):
 
 def read_json(path):
     plain(path)
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    return json.loads(Path(git_network_lease.extended_windows_path(path)).read_text(encoding="utf-8-sig"))
 
 
 def digest(value):
@@ -152,8 +153,10 @@ def runtime(root, *, create=False):
 def safe_error(error):
     text = str(error)
     text = re.sub(r"(https?://)[^/\s@]+@", r"\1<redacted>@", text)
-    return re.sub(r"(?i)(authorization|private-token|access_token|password)([=: ]+)\S+",
+    text = redact(text)
+    text = re.sub(r"(?i)(authorization|private-token|access_token|password)([=: ]+)\S+",
                   r"\1\2<redacted>", text)
+    return text if len(text) <= 2048 else text[:2047] + "…"
 
 
 class Coordination:

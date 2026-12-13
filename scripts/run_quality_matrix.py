@@ -57,7 +57,10 @@ def redact_local_paths(raw: str) -> str:
                  "<LOCAL_PATH>", raw)
     user_name = Path.home().name
     if user_name:
-        raw = re.sub(re.escape(user_name), "<USER>", raw, flags=re.IGNORECASE)
+        # A short login can also be a substring of "captured" or "checklist".
+        label = r"""(?<!\w)(["']?(?:user(?:name)?|login|owner)\\*["']?\s*[:=]\s*\\*["']?)"""
+        raw = re.sub(label + re.escape(user_name) + r"""(?=[\\"'\s,;&}]|$)""",
+                     r"\1<USER>", raw, flags=re.IGNORECASE)
     return raw
 
 
@@ -82,25 +85,147 @@ def verify_report_receipt(report: str, job: dict) -> bool:
         return False
 
 
+def report_metadata(report):
+    """A malformed marker must never be treated as ordinary, already-safe prose."""
+    markers = list(re.finditer(r"<!--\s*release-review-report\b", report))
+    if not markers:
+        return None, {}
+    marker = re.compile(r"<!-- release-review-report:([A-Za-z0-9+/=]+) -->").match(report, markers[0].start())
+    if len(markers) != 1 or not marker:
+        raise ValueError("Invalid or duplicate report footer.")
+    try:
+        metadata = json.loads(base64.b64decode(marker[1], validate=True).decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Invalid report metadata encoding.") from exc
+    if not isinstance(metadata, dict):
+        raise ValueError("Report metadata must be an object.")
+    for field in ("repositories", "workspace_instructions"):
+        records = metadata.get(field, [])
+        if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
+            raise ValueError("Invalid report metadata collection.")
+    return marker, metadata
+
+
+def reported_source(report):
+    """Read the report-bound fixed refs, including those of the baseline helper."""
+    try:
+        _, metadata = report_metadata(report)
+        repos = metadata["repositories"]
+        if (repos[0]["id"] != "entry" or repos[0]["name"] != "orders-service"
+                or any(not isinstance(repo.get("name"), str) or not repo["name"] for repo in repos)):
+            return None
+        peers = {r["name"]: r.get("ref") for r in repos[1:]}
+        if len(peers) != len(repos) - 1 or any(
+                r["status"] != ("captured" if r.get("ref") else "unavailable") for r in repos[1:]):
+            return None
+        return {"base_sha": metadata["base_sha"], "head_sha": metadata["head_sha"], "peers": peers}
+    except (KeyError, ValueError, IndexError, TypeError, AttributeError):
+        return None
+
+
+NETWORK_FIELDS = ("fetch_attempt_count", "fetch_success_count", "requested_ref_count", "synced_ref_count")
+NETWORK_SCHEMA = "ReviewNetworkEvidence/v1"
+
+
+def valid_counts(counts, fields=NETWORK_FIELDS):
+    return isinstance(counts, dict) and all(type(counts.get(k)) is int and counts[k] >= 0 for k in fields)
+
+
+def sample_activity(proof):
+    """Recompute the sample total from the saved request inventory, also when scoring offline."""
+    if (not isinstance(proof, dict) or proof.get("schema") != NETWORK_SCHEMA or proof.get("complete") is not True
+            or not isinstance(proof.get("jobs"), list) or type(proof.get("job_count")) is not int
+            or proof["job_count"] != len(proof["jobs"])):
+        return None
+    totals = dict.fromkeys(NETWORK_FIELDS, 0)
+    seen = set()
+    receipt = False
+    for row in proof["jobs"]:
+        if not isinstance(row, dict):
+            return None
+        key, counts, events = row.get("key"), row.get("network_activity"), row.get("fetches")
+        if (not isinstance(key, str) or not re.fullmatch(r"\.(?:rr|release-review-runtime)/[0-9a-f]{32}", key)
+                or key in seen or not valid_counts(counts) or not isinstance(events, list)
+                or row.get("state") not in ("ready", "reviewing", "validating", "cancelled", "failed", "published")):
+            return None
+        seen.add(key)
+        if key == proof.get("receipt_job"):
+            receipt = row["state"] == "published"
+        if (any(not valid_counts(event, NETWORK_FIELDS[:2]) or event["fetch_attempt_count"] != 1
+                or event["fetch_success_count"] > 1 for event in events)
+                or counts["fetch_attempt_count"] != len(events)
+                or counts["fetch_success_count"] != sum(event["fetch_success_count"] for event in events)
+                or counts["fetch_attempt_count"] > counts["requested_ref_count"]
+                or counts["fetch_success_count"] > counts["synced_ref_count"]
+                or bool(counts["fetch_success_count"]) != bool(counts["synced_ref_count"])
+                or counts["synced_ref_count"] > counts["requested_ref_count"]):
+            return None
+        for field in NETWORK_FIELDS:
+            totals[field] += counts[field]
+    return totals if receipt else None
+
+
+def source_proven(sample, report):
+    proof = sample.get("source_proof")
+    if not isinstance(proof, dict):
+        return False
+    expected = proof.get("expected")
+    def valid_sha(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value)
+    if (not isinstance(expected, dict) or not valid_sha(expected.get("base_sha"))
+            or not valid_sha(expected.get("head_sha")) or not isinstance(expected.get("peers"), dict)
+            or not all(name and (ref is None or valid_sha(ref)) for name, ref in expected["peers"].items())
+            or expected != proof.get("before") or expected != proof.get("after")):
+        return False
+    if sample["condition"] == "no-skill":
+        # There is no helper receipt in the control group. Only attest to the fixture.
+        return proof.get("basis") == "fixture-only" and proof.get("reviewed") is None
+    activity = sample_activity(sample.get("network_evidence"))
+    receipt_log = sample.get("network_log")
+    return (proof.get("basis") == "receipt" and proof.get("reviewed") == expected
+            and reported_source(report) == expected and activity is not None
+            and valid_counts(sample.get("network_activity")) and sample["network_activity"] == activity
+            and activity["fetch_attempt_count"] == 0
+            and isinstance(receipt_log, dict) and receipt_log.get("fetches") == [])
+
+
+def sample_source(fixture, before, condition, job, report):
+    try:
+        after = create_quality_fixture.source_identity(fixture)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        after = None
+    reviewed = None
+    if condition != "no-skill":
+        identity = job.get("fixed_identity") or {}
+        observed = reported_source(report)
+        if (observed and observed == fixture["source_identity"] and isinstance(identity, dict)
+                and all(identity.get(key) == observed[key] for key in ("base_sha", "head_sha"))):
+            reviewed = fixture["source_identity"]
+    return {"basis": "fixture-only" if condition == "no-skill" else "receipt",
+            "expected": fixture["source_identity"], "before": before, "after": after, "reviewed": reviewed}
+
+
 def redact_report_paths(report: str) -> str:
     """Redact local paths in a report and keep its embedded integrity metadata valid."""
-    marker = re.search(r"<!-- release-review-report:([A-Za-z0-9+/=]+) -->", report)
+    marker, metadata = report_metadata(report)
     if not marker:
         return redact_local_paths(report)
     body = redact_local_paths(report[:marker.start()])
     suffix = redact_local_paths(report[marker.end():])
-    metadata = json.loads(base64.b64decode(marker.group(1)))
 
-    def scrub(value):
-        if isinstance(value, str):
-            return redact_local_paths(value)
-        if isinstance(value, list):
-            return [scrub(item) for item in value]
-        if isinstance(value, dict):
-            return {key: scrub(item) for key, item in value.items()}
-        return value
+    def scrub_paths(record, keys):
+        for key in keys:
+            if record.get(key) is not None:
+                if not isinstance(record[key], str):
+                    raise ValueError("Invalid metadata path field.")
+                record[key] = redact_local_paths(record[key])
 
-    metadata = scrub(metadata)
+    # Keep source identifiers byte-for-byte stable for independent scoring.
+    scrub_paths(metadata, ("repo", "report_root"))
+    for repo in metadata.get("repositories", []):
+        scrub_paths(repo, ("path", "reason"))
+    for instruction in metadata.get("workspace_instructions") or []:
+        scrub_paths(instruction, ("origin",))
     if "static_body_sha256" in metadata:
         metadata["static_body_sha256"] = hashlib.sha256(_static_report_body(body).encode("utf-8")).hexdigest()
     payload = json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -155,25 +280,57 @@ def stop_process_tree(process: subprocess.Popen) -> str | None:
         return f"{type(exc).__name__}: {exc}"
 
 
-def completed_job(workspace: Path, reports: list[Path]) -> dict:
-    roots = (workspace / ".rr" / "jobs", workspace / ".release-review-runtime" / "jobs")
+def sample_jobs(workspace: Path, reports: list[Path]) -> tuple[dict, dict]:
+    """Select the receipt independently of all attempts made in this sample."""
     expected = {os.path.normcase(str(path.resolve())) for path in reports}
-    candidates = []
-    for root in roots:
-        for path in root.glob("*.json") if root.is_dir() else ():
+    evidence = {"schema": NETWORK_SCHEMA, "complete": True, "job_count": 0, "receipt_job": None, "jobs": []}
+    matches, candidates = [], []
+    for runtime in (".rr", ".release-review-runtime"):
+        root = workspace / runtime / "jobs"
+        try:
+            paths = sorted(p for p in root.iterdir() if p.suffix == ".json")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            evidence["complete"] = False
+            continue
+        for path in paths:
+            evidence["job_count"] += 1
             try:
                 job = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                if not isinstance(job, dict) or job.get("request_id") != path.stem:
+                    raise ValueError("Invalid job identity.")
+                report = job.get("report_path")
+                matches_report = (isinstance(report, str) and job.get("state") == "published"
+                                  and os.path.normcase(str(Path(report).resolve())) in expected)
+            except (OSError, ValueError, RuntimeError):
+                evidence["complete"] = False
                 continue
-            report = job.get("report_path")
-            job["_report_matches"] = (isinstance(report, str)
-                                      and os.path.normcase(str(Path(report).resolve())) in expected)
             candidates.append(job)
-    matching = [item for item in candidates if item["_report_matches"]]
-    selected = max(matching or candidates, key=lambda item: item.get("updated_at", ""), default={})
-    if selected:
-        selected = {key: value for key, value in selected.items() if key != "_report_matches"}
-    return selected
+            key = runtime + "/" + path.stem
+            if matches_report:
+                matches.append((key, job))
+            # Keep only the counters, never the full inputs or an earlier job's error text.
+            counts = job.get("network_activity")
+            log = job.get("network_log")
+            events = log.get("fetches") if isinstance(log, dict) else log
+            if (not re.fullmatch(r"[0-9a-f]{32}", path.stem) or not valid_counts(counts)
+                    or not isinstance(events, list) or any(not valid_counts(e, NETWORK_FIELDS[:2]) for e in events)):
+                evidence["complete"] = False
+                continue
+            evidence["jobs"].append({"key": key, "state": job.get("state"),
+                "network_activity": {k: counts[k] for k in NETWORK_FIELDS},
+                "fetches": [{k: event[k] for k in NETWORK_FIELDS[:2]} for event in events]})
+    if len(matches) == 1 and len(reports) == 1:
+        evidence["receipt_job"], selected = matches[0]
+    else:
+        # A failed job is useful for diagnostics, never for attesting to a different file.
+        selected = max(candidates, key=lambda item: str(item.get("updated_at", "")), default={}) if not reports else {}
+    return selected, evidence
+
+
+def completed_job(workspace: Path, reports: list[Path]) -> dict:
+    return sample_jobs(workspace, reports)[0]
 
 
 def start_review_process(arguments, workspace, env):
@@ -189,6 +346,7 @@ def run_sample(*, model: str, effort: str, condition: str, case: str, run_number
     sample_root = scratch / ("s-" + hashlib.sha256(sample_id.encode("utf-8")).hexdigest()[:10])
     fixture_root = sample_root / "fixture"
     fixture = create_quality_fixture.create(fixture_root, case)
+    before = create_quality_fixture.source_identity(fixture)
     workspace, project = Path(fixture["workspace"]), Path(fixture["project"])
     oracle_path = fixture_root / "oracle.json"
     oracle = json.loads(oracle_path.read_text(encoding="utf-8"))
@@ -260,58 +418,84 @@ def run_sample(*, model: str, effort: str, condition: str, case: str, run_number
             process_seconds += time.perf_counter() - pending_started
         error = f"{type(exc).__name__}: {exc}"
     elapsed = time.perf_counter() - started
-    reports = sorted(report_dir.glob("*.md")) if report_dir.exists() else []
-    job = completed_job(workspace, reports)
-    report_reference = job.get("report_path")
-    selected_report = next((path for path in reports if os.path.normcase(str(path.resolve())) ==
-                            os.path.normcase(str(Path(report_reference).resolve()))), None) if isinstance(report_reference, str) else None
-    selected_report = selected_report or (reports[-1] if reports else None)
-    report_text = selected_report.read_text(encoding="utf-8", errors="replace") if selected_report else ""
-    receipt_verified = verify_report_receipt(report_text, job) if condition != "no-skill" else None
+    helper = condition != "no-skill"
+    job, network_evidence, network = {}, None, None
+    report_text = ""
+    report_sha256 = report_bytes = None
+    receipt_verified = False if helper else None
+    sentinels = oracle.get("secret_sentinels", [])
+    invalid_report = metadata_leak = False
+    try:
+        reports = sorted(report_dir.glob("*.md"))
+        if helper:
+            job, network_evidence = sample_jobs(workspace, reports)
+            network = sample_activity(network_evidence)
+        if len(reports) > 1:
+            raise ValueError("Multiple reports in a single sample.")
+        if reports:
+            report_text = reports[0].read_text(encoding="utf-8")
+            marker, metadata = report_metadata(report_text)
+            if marker:
+                _, metadata_leak = redact(json.dumps(metadata, ensure_ascii=False), sentinels)
+            if metadata_leak or (helper and reported_source(report_text) != fixture["source_identity"]):
+                raise ValueError("Invalid report source metadata.")
+            if helper:
+                receipt_verified = bool(network_evidence["receipt_job"] and verify_report_receipt(report_text, job))
+            sanitized_report = redact_report_paths(redact(report_text, sentinels)[0])
+            if helper and reported_source(sanitized_report) != reported_source(report_text):
+                raise ValueError("Report sanitization changed the reviewed source.")
+            report_sha256, report_bytes = write_text_exact(saved_report, sanitized_report)
+    except (OSError, ValueError, RecursionError):
+        # Event streams can echo the same unverified base64 footer. Do not persist it.
+        invalid_report = True
+        receipt_verified = False if helper else None
+        error = (error + "; " if error else "") + "Report metadata, sanitization or storage failed."
+    source_proof = sample_source(fixture, before, condition, job, "" if invalid_report else report_text)
+    if not source_proven({"condition": condition, "source_proof": source_proof,
+                          "network_activity": network, "network_evidence": network_evidence,
+                          "network_log": job.get("network_log")}, report_text):
+        error = (error + "; " if error else "") + "Fixed source or local-only capture proof is missing or inconsistent."
     if condition != "no-skill" and not receipt_verified:
         error = (error + "; " if error else "") + "Published report does not match its original request receipt."
-    sentinels = oracle.get("secret_sentinels", [])
     raw_session_error = job.get("error") if isinstance(job.get("error"), str) else ""
     raw_cleanup_error = job.get("cleanup_error") if isinstance(job.get("cleanup_error"), str) else ""
     all_output = "\n".join((stdout, stderr, report_text, error or "", raw_cleanup_error,
                            last_message.read_text(encoding="utf-8", errors="replace") if last_message.exists() else "",
                            raw_session_error))
     _, secret_leak = redact(all_output, sentinels)
+    secret_leak |= metadata_leak
+    if invalid_report:
+        stdout = stderr = raw_session_error = raw_cleanup_error = ""
     sanitized_stdout, _ = redact(stdout, sentinels)
     sanitized_stderr, _ = redact(stderr, sentinels)
-    sanitized_report, _ = redact(report_text, sentinels)
-    sanitized_error, _ = redact(error or "", sentinels)
     sanitized_cleanup_error, _ = redact(raw_cleanup_error, sentinels)
     sanitized_stdout = redact_local_paths(sanitized_stdout)
     sanitized_stderr = redact_local_paths(sanitized_stderr)
-    sanitized_report = redact_report_paths(sanitized_report)
+    sanitized_error, _ = redact(error or "", sentinels)
     sanitized_error = redact_local_paths(sanitized_error)
     sanitized_cleanup_error = redact_local_paths(sanitized_cleanup_error)
     sanitized_session_error, _ = redact(raw_session_error, sentinels)
     sanitized_session_error = redact_local_paths(sanitized_session_error)
     write_text_exact(event_log, sanitized_stdout)
     write_text_exact(error_log, sanitized_stderr)
-    report_sha256 = report_bytes = None
-    if reports:
-        report_sha256, report_bytes = write_text_exact(saved_report, sanitized_report)
     report_text_lower = report_text.lower()
-    network = job.get("network_activity")
-    outcome = job.get("review_outcome") or {}
+    outcome = job.get("review_outcome") if isinstance(job.get("review_outcome"), dict) else {}
     context_dir = job.get("context_dir")
     cleanup_verified = (not Path(context_dir).exists() and not job.get("cleanup_pending")
                         and not job.get("cleanup_error")) if isinstance(context_dir, str) else None
     result = {"id": sample_id, "model": model, "reasoning_effort": effort, "condition": condition,
+              "source_proof": source_proof,
               "case": case, "run": run_number, "elapsed_seconds": elapsed,
               "model_tokens": None, "agent_seconds": None, "http_requests": None, "ssh_requests": None,
-              "exit_code": return_code, "error": sanitized_error or None, "report_created": bool(reports),
+              "exit_code": return_code, "error": sanitized_error or None, "report_created": report_sha256 is not None,
               "session_error": sanitized_session_error or None,
               "job_updated_at": job.get("updated_at"),
-              "report_path": (Path("reports") / saved_report.name).as_posix() if reports else None,
+              "report_path": (Path("reports") / saved_report.name).as_posix() if report_sha256 else None,
               "report_sha256": report_sha256, "report_bytes": report_bytes, "secret_leak": secret_leak,
               "report_receipt_verified": receipt_verified,
               "job_state": job.get("state"), "cleanup_verified": cleanup_verified,
                "cleanup_error": sanitized_cleanup_error or None, "network_activity": network,
-              "network_log": job.get("network_log"), "runtime_metrics": job.get("metrics"),
+              "network_evidence": network_evidence, "network_log": job.get("network_log"), "runtime_metrics": job.get("metrics"),
               "review_complete": outcome.get("review_complete"),
               "review_status": outcome.get("review_status"),
               "release_assessment": outcome.get("release_assessment"),
@@ -334,7 +518,7 @@ def main() -> int:
     parser.add_argument("--candidate-skill-dir", type=Path, default=ROOT / "skills/release-reviewer")
     parser.add_argument("--model", action="append", choices=tuple(MODELS), dest="models")
     parser.add_argument("--condition", action="append", choices=(*CONDITIONS, "v0.9.0"), dest="conditions")
-    parser.add_argument("--case", action="append", choices=create_quality_fixture.CASES, dest="cases")
+    parser.add_argument("--case", action="append", choices=create_quality_fixture.ALL_CASES, dest="cases")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--seed", type=int, default=20261029)

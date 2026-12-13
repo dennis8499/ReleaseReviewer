@@ -124,6 +124,7 @@ NETWORK_ACTIVITY = contextvars.ContextVar("release_reviewer_network_activity", d
 NETWORK_LOG = contextvars.ContextVar("release_reviewer_network_log", default=None)
 CAPTURE_PHASE = contextvars.ContextVar("release_reviewer_capture_phase", default="local-preflight")
 CAPTURE_METRICS = contextvars.ContextVar("release_reviewer_capture_metrics", default=None)
+CAPTURE_REMOTES = contextvars.ContextVar("release_reviewer_capture_remotes", default=None)
 
 
 def empty_network_activity() -> dict[str, int]:
@@ -423,7 +424,7 @@ def strip_trailing_commas(text: str) -> str:
     return "".join(output)
 
 
-def workspace_roots(workspace: Path, workspace_file: Path | None) -> list[Path]:
+def workspace_roots(workspace: Path, workspace_file: Path | None, *, gaps=None) -> list[Path]:
     if workspace_file is None:
         return [workspace]
     try:
@@ -441,24 +442,34 @@ def workspace_roots(workspace: Path, workspace_file: Path | None) -> list[Path]:
             f"VS Code workspace 的 folders 必須是陣列：{workspace_file}"
         )
     roots: list[Path] = []
-    for folder in folders:
-        if not isinstance(folder, dict):
-            continue
-        value = folder.get("path")
-        if not value and folder.get("uri"):
-            parsed = urlparse(str(folder["uri"]))
-            if parsed.scheme == "file":
+    for index, folder in enumerate(folders):
+        value = folder.get("path") if isinstance(folder, dict) else None
+        if not value and isinstance(folder, dict) and isinstance(folder.get("uri"), str):
+            try:
+                parsed = urlparse(folder["uri"])
+            except ValueError:
+                parsed = None
+            if parsed and parsed.scheme == "file" and parsed.netloc.lower() in ("", "localhost"):
                 value = unquote(parsed.path)
                 if os.name == "nt" and value.startswith("/") and len(value) > 2 and value[2] == ":":
                     value = value[1:]
-        if not value:
+                if not Path(value).is_absolute():
+                    value = None
+        # A percent-encoded slash or a file URI with an empty authority can
+        # still decode to a network share. Reject it before any directory I/O.
+        if (not isinstance(value, str) or not value.strip() or "\0" in value
+                or value.replace("\\", "/").startswith("//")):
+            if gaps is not None:
+                gaps.append(f"工作區 folders[{index}] 缺少可辨識的本機路徑，未讀取。")
             continue
-        candidate = Path(str(value))
+        candidate = Path(value)
         if not candidate.is_absolute():
             candidate = workspace_file.parent / candidate
         # Preserve lexical roots so the Group reader can reject links before resolving.
         roots.append(candidate.absolute())
-    return roots or [workspace_file.parent]
+    if not roots:
+        raise ReviewContextError("指定的 VS Code workspace 不含可辨識的本機根目錄。")
+    return roots
 
 
 def has_git_marker(path: Path) -> bool:
@@ -467,8 +478,14 @@ def has_git_marker(path: Path) -> bool:
 
 
 def remote_names(repo: Path) -> list[str]:
+    cache = CAPTURE_REMOTES.get()
+    if cache is not None and repo in cache:
+        return list(cache[repo])
     output = str(run_git(repo, ["remote"]))
-    return [line.strip() for line in output.splitlines() if line.strip()]
+    names = [line.strip() for line in output.splitlines() if line.strip()]
+    if cache is not None:
+        cache[repo] = tuple(names)
+    return names
 
 
 def is_shallow_repository(repo: Path) -> bool:

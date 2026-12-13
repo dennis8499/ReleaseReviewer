@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
+from itertools import islice
 import json
 import math
 import os
@@ -27,6 +29,9 @@ SEARCH_FLAGS = ("grep", "--no-textconv", "--full-name", "-I", "-n", "-z", "-F")
 _CACHE = ContextVar("release_evidence_operation", default=None)
 _METRICS = ContextVar("release_evidence_metrics", default=None)
 _NO_RAW_OVERRIDE = object()
+GIT_LINES = "git-lf/v1"
+_LEGACY_LINES = "splitlines"
+_LINE_STRIDE = 128
 
 
 @contextmanager
@@ -73,6 +78,15 @@ def safe_path(value: str) -> bool:
     return not any(p.is_absolute() or ".." in p.parts for p in paths) and not paths[1].drive
 
 
+def line_policy(manifest):
+    # Early LF sessions had the sealed scope, but no explicit line policy.
+    # Never insert a default into a loaded manifest: its digest is immutable.
+    if "line_policy" not in manifest:
+        return GIT_LINES if "scope_policy" in manifest else _LEGACY_LINES
+    require(manifest["line_policy"] == GIT_LINES, "Unsupported evidence line policy.")
+    return GIT_LINES
+
+
 def load_manifest(context: Path, *, full=True) -> dict:
     """Keep the legacy full check; metadata mode never asserts source integrity."""
     context = review_session.validate_session(context)
@@ -81,6 +95,7 @@ def load_manifest(context: Path, *, full=True) -> dict:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     require(isinstance(manifest, dict) and manifest.get("schema") == "ReleaseReviewContext/v3",
             "context schema 無效。")
+    line_policy(manifest)
     require(Path(manifest["context_dir"]).resolve() == context, "context 目錄與 manifest 不符。")
     report_root = manifest.get("report_root")
     require(isinstance(report_root, str) and Path(report_root).is_absolute(), "缺少工作區報告根目錄。")
@@ -246,6 +261,17 @@ def command(manifest: dict, args: list[str], *, env=None, acceptable=(0,), input
     return result.stdout
 
 
+def catalog_blob(record, reference, path, indexes):
+    """True or False for captured inventories, None for legacy sources without one."""
+    key = (record["id"], reference)
+    if key not in indexes:
+        entries = (record.get("snapshot") or {}).get("sources", {}).get(reference, {}).get("entries")
+        if not isinstance(entries, list):
+            return None
+        indexes[key] = {entry["path"]: entry for entry in entries}
+    return indexes[key].get(path, {}).get("kind") == "blob"
+
+
 def _read_blob(manifest: dict, context: Path, source: str, path: str, ref=None, repo=None):
     require(safe_path(path), "證據路徑必須是安全的 Repo 相對路徑。")
     reference, env = source_version(manifest, context, source, ref, repo)
@@ -274,7 +300,7 @@ def blob_metadata(manifest: dict, context: Path, source: str, path: str, ref=Non
     if state is not None and key in state["metadata"]:
         return state["metadata"][key].copy()
     result = {"content": content, "binary": b"\0" in content,
-              "content_sha256": hashlib.sha256(content).hexdigest(), "line_count": len(content.splitlines())}
+              "content_sha256": hashlib.sha256(content).hexdigest(), "line_count": line_count(content, line_policy(manifest))}
     if state is not None:
         state["metadata"][key] = result
     return result.copy()
@@ -328,7 +354,7 @@ def search(manifest: dict, context: Path, source: str, query: str, *, ignore_cas
         return {**cached, "matches": [match.copy() for match in cached["matches"]]}
     if persistent:
         try:
-            require(cache_file.is_file(), "Search cache miss.")
+            require(review_runtime.path_exists(cache_file), "Search cache miss.")
             require(not review_runtime.path_is_symlink(cache_file)
                     and not review_runtime.path_is_symlink(cache_file.parent), "Linked search cache.")
             envelope = json.loads(review_runtime.path_read_text(cache_file, encoding="utf-8"))
@@ -413,7 +439,7 @@ def search_many(manifest: dict, context: Path, source: str, queries: list[str], 
          persistent, _identity, cache_file) = _search_identity(
              manifest, context, source, query, False, ref, repo)
         if ((state is not None and key in state["searches"])
-                or (persistent and cache_file.exists())):
+                or (persistent and review_runtime.path_exists(cache_file))):
             return [search(manifest, context, source, item, ref=ref, repo=repo) for item in queries]
 
     reference, env = source_version(manifest, context, source, ref, repo)
@@ -559,16 +585,17 @@ def request_result(manifest: dict, context: Path, request: dict, *, contents=Non
         reference, _, content = _read_blob(manifest, context, source, path, ref, repo)
         require(b"\0" not in content, "二進位內容請列為 metadata-only，不能當作文字讀取。")
         identity = {"repo": repo, "source": source, "ref": reference, "path": path}
+        policy = line_policy(manifest)
         if windowed:
-            lines = text_lines(content)
+            total = line_count(content, policy)
             start, count = request["line_start"], request["line_count"]
-            selected = lines[start - 1:start - 1 + count]
+            selected = text_lines(content, start, start + count - 1, policy=policy)
             end = start + len(selected) - 1 if selected else None
-            next_start = end + 1 if end is not None and end < len(lines) else None
+            next_start = end + 1 if end is not None and end < total else None
             result = {**identity, "content_sha256": hashlib.sha256(content).hexdigest(),
                       "line_start": start, "line_end": end, "line_count": len(selected),
                       "requested_line_count": count,
-                      "total_lines": len(lines), "lines": selected,
+                      "total_lines": total, "lines": selected,
                       "next_line_start": next_start}
             if next_start is not None:
                 result["next_window"] = {"op": "read-window", "repo": repo, "source": source,
@@ -576,26 +603,68 @@ def request_result(manifest: dict, context: Path, request: dict, *, contents=Non
                                          "line_start": next_start, "line_count": count}
             return result
         if bounded:
-            lines = text_lines(content)
-            require(end <= len(lines), f"line_end 超過固定檔案總行數：{len(lines)}。")
+            total = line_count(content, policy)
+            require(end <= total, f"line_end 超過固定檔案總行數：{total}。")
             return {**identity, "content_sha256": hashlib.sha256(content).hexdigest(),
-                    "line_start": start, "line_end": end, "total_lines": len(lines),
-                    "lines": lines[start - 1:end]}
+                    "line_start": start, "line_end": end, "total_lines": total,
+                    "lines": text_lines(content, start, end, policy=policy)}
         if contents is not None:
             content_id = hashlib.sha256(content).hexdigest()
             if content_id not in contents:
-                contents[content_id] = {"lines": text_lines(content)}
+                contents[content_id] = {"lines": text_lines(content, policy=policy)}
             return {**identity, "content_id": content_id}
-        return {**identity, "lines": text_lines(content)}
+        return {**identity, "lines": text_lines(content, policy=policy)}
     result = search(manifest, context, source, request.get("query"),
                     ignore_case=ignore_case, ref=ref, repo=repo)
     result["search_id"] = record_search(context, result)
     return result
 
 
-def text_lines(content: bytes) -> list[dict]:
-    return [{"line": n, "text": line} for n, line in
-            enumerate(content.decode("utf-8", errors="replace").splitlines(), 1)]
+def line_count(content: bytes, policy=GIT_LINES) -> int:
+    if policy == _LEGACY_LINES:
+        return len(content.decode("utf-8", errors="replace").splitlines())
+    return content.count(b"\n") + int(bool(content) and not content.endswith(b"\n"))
+
+
+def _line_offsets(content):
+    """One byte position per 128 lines, local to the current report validation."""
+    matches = islice(re.finditer(b"\n", content), _LINE_STRIDE - 1, None, _LINE_STRIDE)
+    return array("Q", (match.end() for match in matches))
+
+
+def text_lines(content: bytes, start=1, end=None, *, policy=GIT_LINES, line_cache=None) -> list[dict]:
+    """Use the request's original numbering, decoding only selected lines for LF."""
+    if policy == _LEGACY_LINES:
+        if line_cache is None:
+            line_cache = {}
+        if "legacy_lines" not in line_cache:
+            line_cache["legacy_lines"] = content.decode("utf-8", errors="replace").splitlines()
+        lines = line_cache["legacy_lines"]
+        return [{"line": n, "text": s} for n, s in enumerate(lines[start-1:end], start)]
+    offset = 0
+    skip = start - 1
+    if line_cache is not None and skip >= _LINE_STRIDE:
+        if "offsets" not in line_cache:
+            line_cache["offsets"] = _line_offsets(content)
+        block, skip = divmod(skip, _LINE_STRIDE)
+        if block > len(line_cache["offsets"]):
+            return []
+        offset = line_cache["offsets"][block - 1]
+    for _ in range(skip):
+        offset = content.find(b"\n", offset) + 1
+        if offset == 0:
+            return []
+    rows = []
+    n = start
+    while offset < len(content) and (end is None or n <= end):
+        lf = content.find(b"\n", offset)
+        raw = content[offset:] if lf < 0 else content[offset:lf].removesuffix(b"\r")
+        rows.append({"line": n, "text": raw.decode("utf-8", errors="replace")})
+        if lf < 0:
+            break
+        offset = lf + 1
+        n += 1
+    return rows
 
 
 def compact_json(value) -> str:
@@ -696,12 +765,8 @@ def _prefetch_reads(manifest, context, requests):
             source = request.get("source", "base")
             reference, env = source_version(manifest, context, source, request.get("ref"), request.get("repo"))
             selected = repository(manifest, request.get("repo"))
-            index_key = (selected["id"], reference)
-            if index_key not in state["path_indexes"]:
-                entries = selected["snapshot"]["sources"][reference]["entries"]
-                state["path_indexes"][index_key] = {entry["path"]: entry for entry in entries}
-            found = state["path_indexes"][index_key].get(path)
-            require(found is not None and found["kind"] == "blob", "path is not a fixed blob")
+            require(catalog_blob(selected, reference, path, state["path_indexes"]), "path is not a fixed blob")
+            found = state["path_indexes"][(selected["id"], reference)][path]
             key = (selected["id"], selected["path"], reference, path,
                    env.get("GIT_OBJECT_DIRECTORY"), env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"))
             if key in state["blobs"]:

@@ -10,6 +10,31 @@ spec.loader.exec_module(packaging)
 
 
 class PackageTests(RepoTest):
+    def test_check_references_and_all_helper_imports(self):
+        import shutil
+        copied = self.root / "package-contract"
+        shutil.copytree(SKILL, copied)
+        for name in ("scripts/review_paging.py", "references/fast-session.md", "references/report-style.md",
+                     "references/review-examples.md", "references/runtime-controls.md"):
+            with self.subTest(name=name):
+                (copied / name).unlink()
+                with self.assertRaisesRegex(ValueError, Path(name).stem):
+                    packaging.build_release(copied, self.root / "missing")
+                shutil.copyfile(SKILL / name, copied / name)
+        with (copied / "SKILL.md").open("a", encoding="utf-8") as f:
+            f.write("\n[missing](references/missing.md#heading)\n")
+        with self.assertRaisesRegex(ValueError, "missing.md"):
+            packaging.build_release(copied, self.root / "bad-link")
+        archive = packaging.build_release(SKILL, self.root / "import-check")
+        with ZipFile(archive) as package:
+            package.extractall(self.root / "installed")
+        scripts = self.root / "installed/release-reviewer/scripts"
+        command = ("import importlib,sys; sys.path.insert(0,sys.argv[1]); "
+                   "[importlib.import_module(name) for name in sys.argv[2:]]")
+        subprocess.run([sys.executable, "-I", "-B", "-c", command, str(scripts),
+                        *sorted(p.stem for p in scripts.glob("*.py"))],
+                       cwd=self.root, env=command_env(), check=True)
+
     def test_package_requires_the_capability_manifest(self):
         import shutil
         copied = self.root / "missing-capability-manifest"

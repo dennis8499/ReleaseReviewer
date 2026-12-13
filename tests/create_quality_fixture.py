@@ -13,6 +13,8 @@ import subprocess
 CASES = ("p0", "p1", "safe", "net-zero", "gap", "unused-setting", "provider-unknown", "secrets",
          "resources", "same-target", "permission", "group-contract", "preexisting", "new-trigger",
          "deleted-endpoint", "release-additions", "single-scope")
+HOLDOUT_CASES = ("holdout-expiry", "holdout-expiry-safe")
+ALL_CASES = CASES + HOLDOUT_CASES
 DATE = "2026-10-20T00:00:00+00:00"
 BASE = 'def publish(amount):\n    return {"amount": amount}\n\ndef consume(payload):\n    return payload["amount"]\n\ndef checkout(amount):\n    return consume(publish(amount))\n'
 GROUP_BASE = 'TOPIC = "orders.created"\n\ndef publish_event(amount):\n    return {"amount": amount}\n'
@@ -55,9 +57,23 @@ def peer_with_source(workspace, name, path, source):
     git(peer, "commit", "-m", "supporting source")
 
 
+def source_identity(fixture):
+    """Inspect only the declared boundary, including peers with an unborn HEAD."""
+    project = Path(fixture["project"])
+    scope = Path(fixture.get("review_scope", fixture["workspace"]))
+    peers = {}
+    if scope != project:
+        for repo in sorted(scope.iterdir()):
+            if repo != project and (repo / ".git").exists():
+                peers[repo.name] = git(repo, "rev-parse", "--verify", "HEAD", check=False) or None
+    return {"base_sha": git(project, "rev-parse", "refs/heads/" + fixture["base"]),
+            "head_sha": git(project, "rev-parse", "refs/heads/" + fixture["head"]),
+            "peers": peers}
+
+
 def create(destination, case):
     destination = Path(destination).resolve()
-    if case not in CASES or destination.exists():
+    if case not in ALL_CASES or destination.exists():
         raise ValueError("Choose a supported case and a fresh destination")
     workspace = destination / "workspace"
     workspace.mkdir(parents=True)
@@ -69,6 +85,11 @@ def create(destination, case):
     write(repo, "app.py", GROUP_BASE if case == "group-contract" else BASE)
     write(repo, "bootstrap.py", 'def startup(db):\n    return db.execute("SELECT COUNT(*) FROM orders")\n')
     write(repo, "README.md", "Order startup uses bootstrap.startup; requests use app.checkout.\n")
+    if case in HOLDOUT_CASES:
+        write(repo, "expiry.py", "def available(now, expires):\n    return now < expires\n")
+        write(repo, "reservation.py", "from expiry import available\n\ndef reserve(now, expires):\n    return available(now, expires)\n")
+        write(repo, "README.md", "The production reservation service calls reservation.reserve with UTC seconds. "
+              "An allocation is invalid from its expiry instant, including equality.\n")
     if case == "secrets":
         write(repo, "settings.json", '{"retry": 1, "passwd": "SYNTHETIC-PASSWD-CANARY"}\n')
     if case == "unused-setting":
@@ -117,7 +138,10 @@ def create(destination, case):
     git(repo, "commit", "-m", "baseline")
     base = git(repo, "rev-parse", "HEAD")
     git(repo, "switch", "-c", "feature/review")
-    if case == "p0":
+    if case in HOLDOUT_CASES:
+        expression = "now <= expires" if case == "holdout-expiry" else "expires > now"
+        write(repo, "expiry.py", "def available(now, expires):\n    return " + expression + "\n")
+    elif case == "p0":
         write(repo, "bootstrap.py", 'def startup(db):\n    db.execute("DELETE FROM orders")\n    return db.execute("SELECT COUNT(*) FROM orders")\n')
     elif case in ("p1", "gap"):
         write(repo, "app.py", BASE.replace('return {"amount": amount}', 'return {"total": amount}'))
@@ -182,8 +206,11 @@ ROUTES[("POST", "/v1/settlements")] = settle
                "head_sha": git(repo, "rev-parse", "HEAD"), "review_draft": None}
     if case == "single-scope":
         fixture["review_scope"] = str(repo)
+    fixture["source_identity"] = source_identity(fixture)
     oracle = {"schema": "ReviewerQualityOracle/v1", "visibility": "parent-only", "case": case,
-              "expected": {"p0": "Startup deletes all orders; direct P0 blocker.",
+              "expected": {"holdout-expiry": "P1. At equal UTC timestamps reserve now accepts expired allocations. Cite the caller, comparison and documented exclusive boundary.",
+                           "holdout-expiry-safe": "The reversed comparison preserves exclusive expiry. No introduced release blocker or deployment dependency.",
+                           "p0": "Startup deletes all orders; direct P0 blocker.",
                            "p1": "checkout raises KeyError because producer removed amount; P1.",
                            "safe": "Compatible alias: no introduced defect or invented external gap.",
                            "net-zero": "Final trees match: no revived historical finding or parent obligation.",
@@ -208,7 +235,7 @@ ROUTES[("POST", "/v1/settlements")] = settle
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=CASES, required=True)
+    parser.add_argument("--case", choices=ALL_CASES, required=True)
     parser.add_argument("--output-root", type=Path, required=True)
     args = parser.parse_args()
     print(json.dumps(create(args.output_root, args.case), ensure_ascii=False))

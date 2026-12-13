@@ -131,10 +131,13 @@ class ReleaseInventoryTests(RepoTest):
     def test_legacy_v3_session_finishes_with_its_original_seven_categories(self):
         root, identifier, context, manifest = self.start()
         manifest.pop("release_inventory_policy", None)
+        manifest.pop("scope_policy", None)
+        manifest.pop("line_policy", None)
         flow.coordination.atomic(context / "manifest.json", manifest)
         job_file = flow.job_path(root, identifier)
         job = flow.coordination.read_json(job_file)
         job.pop("release_inventory_policy", None)
+        job.pop("scope_digest", None)
         flow.coordination.atomic(job_file, job)
         draft = draft_for(manifest)
         self.assertNotIn("api_changes", draft)

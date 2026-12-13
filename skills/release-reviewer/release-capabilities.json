@@ -8,6 +8,8 @@
     "request_id": true,
     "read_only_view": true,
     "status_summary": true,
+    "published_outcome_paging": true,
+    "published_network_log_paging": true,
     "read_window": true,
     "updates_file": true,
     "durable_review_progress": true,

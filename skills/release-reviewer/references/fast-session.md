@@ -99,4 +99,16 @@ $citation = [ordered]@{
 
 每批保存判斷前，確認變更覆蓋引用了要求的比較版本，結論引用對應的最終版本，跨 Repo 關係引用兩端的固定程式。無法證實的關係保留缺口和所缺證據。
 
+`check.warnings` 中的 `baseline_relation` 和 `search_relation` 提醒你核對跨檔呼叫、改名、別名或等價移動。警告不會改變驗證結果。依實際程式判斷因果，勿為了消除警告而替換有效證據。若 `status --summary` 回傳 `draft_error`，修復原草稿的 JSON，再用相同 request 執行 `check`。
+
 用同一個 `check` 的欄位錯誤、`expected_ref` 與 `diff_root_candidates` 合併修正。選差異起點前逐一核對引用與風險的因果關係。收到 `repair_stalled` 且可用證據未變時，保留該項待補證據及草稿，交代誰能提供什麼資料。取得新證據後從原 request 接續。其餘獨立項目可繼續審查。
+
+## 發布結果分頁
+
+支援 `features.published_outcome_paging` 時，大型發布結果的第一頁含 `outcome_paged=true`、總數與 `outcome_json_chunk`。從一個命令的第一頁開始，依序串接各頁已解碼的字串，不要加入換行。每次使用前一頁的 `next_outcome_cursor`。
+
+~~~powershell
+python -X utf8 -B $script status --summary --runtime-root $runtime --request-id $requestId --outcome-cursor $cursor
+~~~
+
+直到游標為 null，將串接結果解析為完整的 `ReleaseReviewOutcome/v1`。報告發布後即使暫存資料已清理，仍可從 `status --summary` 重新開始。不要混用不同命令的第一頁或跨 request 使用游標。

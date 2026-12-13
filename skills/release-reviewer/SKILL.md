@@ -36,6 +36,6 @@ python -X utf8 -B "<skill>/scripts/review_session.py" check --runtime-root "<run
 python -X utf8 -B "<skill>/scripts/review_session.py" finish --runtime-root "<runtime>" --request-id "<id>"
 ~~~
 
-依 `check` 的摘要與剩餘覆蓋在同一快照[修稿](references/fast-session.md#修稿)，由 `finish` 驗證證據並發布。以 `status --summary`（舊 helper 用 `status`）核對發布收據。回覆靜態完整性、阻擋、缺口、Checklist 項數及入口 Repo 的報告連結。[報告格式](references/report-style.md)
+依 `check` 的摘要、關聯提醒與剩餘覆蓋在同一快照[修稿](references/fast-session.md#修稿)，由 `finish` 驗證證據並發布。以 `status --summary`（舊 helper 用 `status`）核對發布收據。如有 `outcome_paged`，先[讀完發布結果](references/fast-session.md#發布結果分頁)。回覆靜態完整性、阻擋、缺口、Checklist 項數及入口 Repo 的報告連結。[報告格式](references/report-style.md)
 
 重試、取消或清理見 [Session 操作](references/session-details.md#check-finish-and-cancel)。

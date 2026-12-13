@@ -324,8 +324,12 @@ def launch_preflight(args):
     for name in ("workspace", "project"):
         if not coordination.plain(Path(getattr(args, name))).is_dir():
             raise ValueError(f"Release review {name} directory does not exist.")
-    if args.workspace_file and not coordination.plain(Path(args.workspace_file)).is_file():
-        raise ValueError("Release review workspace file does not exist.")
+    if args.workspace_file:
+        import git_support
+        workspace_file = coordination.plain(Path(args.workspace_file))
+        if not workspace_file.is_file():
+            raise ValueError("Release review workspace file does not exist.")
+        git_support.workspace_roots(Path(args.workspace), workspace_file)
     location = paths["session"]
     try:
         if not location["path"]:
@@ -357,11 +361,12 @@ def fixed_identity(manifest):
             "diff_base", "generated_at", "capture_completed_at", "snapshot_policy") if key in manifest}
 
 
-def receipt_anchors(job, manifest):
+def receipt_anchors(job, manifest, *, worklist=None):
     import frozen_evidence
+    import review_worklist
     policy = manifest.get("validation_policy")
     if policy is None:
-        if "snapshot_receipts" in job:
+        if "snapshot_receipts" in job or "scope_digest" in job or "scope_policy" in manifest:
             raise ValueError("Snapshot validation policy was removed from this request.")
         return None  # Sessions created by older versions always fully validate.
     if policy != frozen_evidence.RECEIPT_POLICY:
@@ -372,6 +377,10 @@ def receipt_anchors(job, manifest):
         raise ValueError("Risk baseline policy differs from this request.")
     if job.get("release_inventory_policy") != manifest.get("release_inventory_policy"):
         raise ValueError("Release inventory policy differs from this request.")
+    if "scope_digest" in job or "scope_policy" in manifest:
+        if (manifest.get("scope_policy") != review_worklist.SCOPE_POLICY
+                or job.get("scope_digest") != review_worklist.scope_digest(manifest, worklist=worklist)):
+            raise ValueError("Fixed review scope differs from this request.")
     anchors = job.get("snapshot_receipts")
     captured = {item["id"]: item for item in manifest["repositories"] if item["status"] == "captured"}
     if not isinstance(anchors, dict) or set(anchors) != set(captured):
@@ -390,6 +399,9 @@ def diagnostics(draft, manifest, *, known_bounds=None):
     import chain_review
     import coverage_policy
     errors = []
+    warnings = []
+    path_indexes = {}
+    index = review_worklist.ValidationIndex(manifest)
     def error(code, pointer, message, **details):
         errors.append({"code": code, "pointer": pointer, "message": message, **details})
     if not isinstance(draft, dict):
@@ -404,7 +416,7 @@ def diagnostics(draft, manifest, *, known_bounds=None):
     if baseline_policy is not None and (baseline_policy != review_worklist.BASELINE_POLICY
             or draft.get("risk_baseline_policy", baseline_policy) != baseline_policy):
         error("risk_baseline_policy", "/risk_baseline_policy", "draft and fixed entry-base policy must match")
-    if draft.get("report_layout") not in (None, "engineering-review/v1", "engineering-review/v2"):
+    if draft.get("report_layout") not in review_worklist.LAYOUTS:
         error("layout", "/report_layout", "unsupported report layout")
     if not isinstance(draft.get("summary"), str) or not draft["summary"].strip():
         error("required", "/summary", "summary is required")
@@ -478,9 +490,7 @@ def diagnostics(draft, manifest, *, known_bounds=None):
                         or (source != "merge-parent" and reference != expected_ref)):
                     error("evidence_identity", at, "Repo/source/ref differs from the frozen catalog")
                     valid = False
-                snapshot = catalog[repo].get("snapshot", {}).get("sources", {}).get(reference, {})
-                entries = snapshot.get("entries")
-                if isinstance(entries, list) and not any(row.get("path") == path and row.get("kind") == "blob" for row in entries):
+                if ev.catalog_blob(catalog[repo], reference, path, path_indexes) is False:
                     error("evidence_path", at + "/path", "path is not a captured blob at this source")
                     valid = False
             first, last = item.get("line_start"), item.get("line_end")
@@ -497,9 +507,10 @@ def diagnostics(draft, manifest, *, known_bounds=None):
         return checked
 
     def search_records(value, pointer, repo, source):
+        queries = []
         if not isinstance(value, list):
             error("search_array", pointer, "saved search IDs must be an array")
-            return
+            return queries
         for i, identifier in enumerate(value):
             at = f"{pointer}/{i}"
             if not isinstance(identifier, str) or not coordination.DIGEST.fullmatch(identifier):
@@ -519,10 +530,13 @@ def diagnostics(draft, manifest, *, known_bounds=None):
                 if (record.get("repo") != repo or record.get("source") != source
                         or record.get("ref") != reference or record.get("scope") != "repo"):
                     raise ValueError("saved search must use this exact Repo and fixed source")
+                if isinstance(record.get("query"), str):
+                    queries.append(record["query"])
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 error("search_record", at, str(exc))
+        return queries
 
-    roots = {row["id"] for row in manifest.get("diff_roots", [])}
+    roots = index.roots
     def diff_links(row, pointer):
         if "diff_roots" not in manifest:
             return
@@ -533,7 +547,8 @@ def diagnostics(draft, manifest, *, known_bounds=None):
             error("diff_roots", pointer + "/diff_roots", "extensions need unique captured Diff root IDs")
         if not nonempty(row.get("diff_reason")):
             error("diff_reason", pointer + "/diff_reason", "describe the causal relation to the captured Diff")
-    expected = set(review_worklist.expected_coverage(manifest))
+    coverage = review_worklist.expected_coverage(manifest)
+    expected = set(coverage)
     covered = set()
     for i, row in enumerate(rows["coverage"]):
         if not isinstance(row, dict):
@@ -552,7 +567,7 @@ def diagnostics(draft, manifest, *, known_bounds=None):
         if any(item["repo"] != "entry" or item["path"] != path for item in evidence):
             error("coverage_evidence", f"/coverage/{i}/evidence", "coverage must cite its own entry path")
         if isinstance(path, str) and path in expected and row.get("status") == "reviewed":
-            required = review_worklist.expected_coverage(manifest)[path]
+            required = coverage[path]
             if not required <= {(item["source"], item["ref"]) for item in evidence}:
                 error("coverage_sources", f"/coverage/{i}/evidence", "missing a required fixed comparison source")
     for path in sorted(expected - covered):
@@ -703,13 +718,22 @@ def diagnostics(draft, manifest, *, known_bounds=None):
             if row.get("id") != f"{prefix}-{i+1:03}":
                 error("id", f"/{field}/{i}/id", "IDs must be sequential")
             names = list(required)
+            queries = None
             if field == "code_risks" and draft.get("report_layout"):
-                names += ["scenario", "expected", "actual"]
+                names.extend(review_worklist.risk_layout_fields(draft["report_layout"]))
+            if field == "code_risks" and draft.get("report_layout") != "engineering-review/v2":
+                for key in ("expected", "actual"):
+                    if key in row and not nonempty(row[key]):
+                        error("text", f"/{field}/{i}/{key}", key + " must be nonempty text when supplied")
             for name in names:
                 value = row.get(name)
                 if not isinstance(value, str) or not value.strip() or value.strip() == "未提供":
                     error("required", f"/{field}/{i}/{name}", name + " is required")
             if field == "code_risks":
+                if row.get("scenario_source") not in ("code-derived", "reproduced"):
+                    error("scenario_source", f"/{field}/{i}/scenario_source", "unknown scenario source")
+                elif row["scenario_source"] == "reproduced" and not rows["tests_executed"]:
+                    error("reproduction", "/tests_executed", "a reproduced scenario needs an executed check")
                 if manifest.get("risk_causality_policy") == review_worklist.RISK_POLICY:
                     diff_links(row, f"/{field}/{i}")
                 if row.get("priority") not in ("P0", "P1"):
@@ -721,15 +745,22 @@ def diagnostics(draft, manifest, *, known_bounds=None):
                     last_priority = priority
                 if draft.get("report_layout"):
                     tech = row.get("technical_details", {})
-                    for name in ("explanation", "impact_scope", "engineering_fix"):
+                    for name in review_worklist.TECHNICAL_FIELDS:
                         value = tech.get(name) if isinstance(tech, dict) else None
                         if not isinstance(value, str) or not value.strip() or value.strip() == "未提供":
                             error("required", f"/{field}/{i}/technical_details/{name}", name + " is required")
+                    if draft["report_layout"] == "engineering-review/v2":
+                        prose = {key: row.get(key) for key in review_worklist.RISK_PROSE_FIELDS}
+                        if isinstance(tech, dict):
+                            prose.update({"technical_details/" + k: tech.get(k) for k in review_worklist.TECHNICAL_FIELDS})
+                        for key, value in prose.items():
+                            if nonempty(value) and not review_worklist.risk_prose(value):
+                                error("risk_prose", f"/{field}/{i}/{key}", "provide a substantive explanation")
             else:
                 diff_links(row, f"/{field}/{i}")
                 if not isinstance(row.get("baseline_searches"), list) or not row["baseline_searches"]:
                     error("baseline_search", f"/{field}/{i}/baseline_searches", "entry base first-use searches are required")
-                search_records(row.get("baseline_searches", []), f"/{field}/{i}/baseline_searches", "entry", "base")
+                queries = search_records(row.get("baseline_searches", []), f"/{field}/{i}/baseline_searches", "entry", "base")
                 if field == "config_changes":
                     definitions = citations(row.get("definition_evidence", []), f"/{field}/{i}/definition_evidence")
                     if row.get("definition_status") == "defined" and not final_evidence(definitions):
@@ -741,15 +772,18 @@ def diagnostics(draft, manifest, *, known_bounds=None):
                         and resource_rules.new_definition_needs_preview(field, row)):
                     error("definition_preview", f"/{field}/{i}/evidence", "new API, configuration file and table definitions need a clean merge preview")
             evidence = citations(row.get("evidence", []), f"/{field}/{i}/evidence")
+            warning = index.relation_warning(row, evidence, queries)
+            if warning:
+                warnings.append({"code": warning[0], "pointer": f"/{field}/{i}", "message": warning[1]})
             valid_absence = False
             if field == "code_risks":
                 try:
-                    review_worklist.validate_risk_baseline(row, manifest, evidence)
+                    review_worklist.validate_risk_baseline(row, manifest, evidence, index=index)
                 except (ValueError, KeyError, TypeError) as exc:
                     error("risk_baseline", f"/{field}/{i}/baseline_reason", str(exc))
             if field == "code_risks" and manifest.get("risk_causality_policy") == review_worklist.RISK_POLICY:
                 try:
-                    _, absence = review_worklist.validate_risk_links(row, manifest, evidence)
+                    _, absence = review_worklist.validate_risk_links(row, manifest, evidence, index=index)
                     valid_absence = bool(absence)
                 except (ValueError, KeyError, TypeError) as exc:
                     candidates = review_worklist.risk_root_candidates(manifest, evidence)
@@ -781,18 +815,30 @@ def diagnostics(draft, manifest, *, known_bounds=None):
             "summary_preview": preview,
             "summary_is_default": review_worklist.default_summary(summary),
             "git_commands": 0, "evidence_validation": "deferred-to-finish",
-            "precheck_passed": not errors, "errors": errors, "remaining": remaining,
+            "precheck_passed": not errors, "errors": errors, "warnings": warnings, "remaining": remaining,
             **({"repair_key": coordination.digest(errors)} if errors else {})}
+
+
+def verified_report(job):
+    """A committed file can outlive an interrupted publication callback."""
+    if job["state"] == "published":
+        verify_receipt(job)
+        return job["report_path"]
+    planned = job.get("planned_report")
+    if planned and Path(planned).is_file():
+        verify_receipt({**job, "report_path": planned})
+        return planned
+    return None
 
 
 def check(root, identifier):
     import evidence
     job, context = metadata(root, identifier)
-    if job["state"] == "published" or job.get("planned_report") and Path(job["planned_report"]).is_file():
-        report_job = job if job["state"] == "published" else {**job, "report_path": job["planned_report"]}
-        verify_receipt(report_job)
+    report = verified_report(job)
+    if report:
         outcome = published_outcome(job)
         return {"schema": "ReleaseReviewDraftDiagnostics/v1", "request_id": identifier,
+                "report_path": report, **review_paging.cleanup_fields(job), **review_paging.network_fields(job),
                 "state": job["state"], "publication_complete": job["state"] == "published", "draft_check": "not-applicable-published",
                 "evidence_verified": False, "git_commands": 0,
                 "evidence_validation": "previous-published-validation", "precheck_passed": True,
@@ -816,19 +862,15 @@ def check(root, identifier):
 
 def status(root, identifier):
     job, context = metadata(root, identifier)
-    published = False
-    if job["state"] == "published":
-        verify_receipt(job)
-        published = True
-    elif job.get("planned_report") and Path(job["planned_report"]).exists():
-        verify_receipt({**job, "report_path": job["planned_report"]})
-        published = True
-    result = {key: value for key, value in job.items() if key != "input_digest"}
+    report = verified_report(job)
+    result = {key: value for key, value in job.items() if key not in ("input_digest", "review_outcome")}
     result["publication_complete"] = job["state"] == "published"
-    if published:
+    if report:
         outcome = published_outcome(job)
-        result.update(review_outcome=outcome, **outcome_fields(outcome))
-    if job["state"] in ("ready", "reviewing") and context.exists():
+        result.update(report_path=report, review_outcome=outcome, **outcome_fields(outcome))
+        # Older jobs may still contain large diagnostics from an earlier repair.
+        result.pop("errors", None)
+    elif job["state"] in ("ready", "reviewing") and context.exists():
         result["resume"] = check(root, identifier)
         manifest = coordination.read_json(context / "manifest.json")
         result["resume"].update(fixed_identity(manifest))
@@ -837,14 +879,18 @@ def status(root, identifier):
     return result
 
 
-def status_summary(root, identifier):
+def status_summary(root, identifier, *, outcome_cursor=None, network_log_cursor=None):
     """A read-only, bounded projection of one request; no Git or artifact writes."""
     import evidence as ev
+    import review_worklist
     job, context = metadata(root, identifier)
-    if job["state"] == "published":
-        verify_receipt(job)
-    elif job.get("planned_report") and Path(job["planned_report"]).is_file():
-        verify_receipt({**job, "report_path": job["planned_report"]})
+    report = verified_report(job)
+    if outcome_cursor is not None and network_log_cursor is not None:
+        raise ValueError("Supply only one publication cursor.")
+    if (outcome_cursor is not None or network_log_cursor is not None) and not report:
+        raise ValueError("Publication cursors require a verified report.")
+    if network_log_cursor is not None:
+        return review_paging.network_log_page(job, network_log_cursor)
     result = {"schema": "ReleaseReviewStatusSummary/v1", "request_id": identifier,
               "state": job["state"], "phase": job.get("phase"),
               "updated_at": job.get("updated_at"),
@@ -854,28 +900,34 @@ def status_summary(root, identifier):
               "fixed_identity": job.get("fixed_identity"),
               "draft_path": job.get("draft_path"),
               "publication": {"complete": job.get("state") == "published",
-                              "report_path": job.get("report_path"),
-                              "review_outcome": published_outcome(job) if job.get("state") == "published" else None}}
+                              "report_path": report,
+                              "review_outcome": published_outcome(job) if report else None}}
     if job.get("git_coordination"):
         result["git_coordination"] = job["git_coordination"]
-    if (job.get("network_log") or {}).get("private_ref_cleanup_pending"):
-        result["private_ref_cleanup_pending"] = True
-    if (job.get("network_log") or {}).get("repository_private_ref_cleanup_pending"):
-        result["repository_private_ref_cleanup_pending"] = True
+    result.update(review_paging.cleanup_fields(job, summary=True))
     metrics = job.get("metrics", {})
     result["timings"] = {name: metrics[name] for name in
                          ("capture_seconds", "read_search_seconds", "draft_update_seconds",
                           "draft_check_seconds", "draft_check_count", "draft_check_rejected_count",
                           "validation_publish_seconds", "cleanup_seconds") if name in metrics}
-    if context.exists() and job["state"] in ("ready", "reviewing", "validating"):
+    if not report and context.exists() and job["state"] in ("ready", "reviewing", "validating"):
         manifest = ev.load_manifest(context, full=False)
-        worklist = coordination.read_json(context / "review-worklist.json")
+        raw_worklist = review_worklist.worklist_bytes(manifest)
+        receipt_anchors(job, manifest, worklist=raw_worklist)
+        worklist = json.loads(raw_worklist)
         operation_ids = {_worklist_operation(request)["id"]
                          for request in worklist.get("requests", []) if isinstance(request, dict)}
         checkpoints = manifest.get("operations", {})
         completed = len(checkpoints)
         done_worklist = len(operation_ids.intersection(checkpoints))
-        diagnostics_result = diagnostics(coordination.read_json(context / "review-result-draft.json"), manifest)
+        try:
+            draft = coordination.read_json(context / "review-result-draft.json")
+        except (OSError, ValueError) as exc:
+            result["draft_error"] = {"code": "authoring.invalid-draft-file", "recoverable": True,
+                                     "message": coordination.safe_error(exc)[:512]}
+            diagnostics_result = {"errors": [result["draft_error"]]}
+        else:
+            diagnostics_result = diagnostics(draft, manifest)
         state = read_progress(context, identifier)
         result["counts"] = {"completed_operations": completed,
                              "worklist_operations": len(operation_ids),
@@ -905,12 +957,33 @@ def status_summary(root, identifier):
         result["draft_remaining"] = {name: len(values) if isinstance(values, list) else None
                                       for name, values in diagnostics_result.get("remaining", {}).items()}
         result["diagnostic_errors"] = len(diagnostics_result.get("errors", []))
-    elif job.get("state") == "published":
+    elif report:
         result["counts"] = {"completed_operations": None, "worklist_operations": None,
                              "worklist_completed": None, "worklist_remaining": 0}
         result["review_progress"] = None
+    if report:
+        result.update(review_paging.network_fields(job))
+        return review_paging.publication_response(result, result["publication"]["review_outcome"],
+                                                  VIEW_LIMIT, cursor=outcome_cursor, summary=True)
     if len(review_runtime.canonical(result)) > VIEW_LIMIT:
-        raise ValueError("Status summary exceeds the bounded response size.")
+        result["summary_truncated"] = True
+        # Revision, pending state, counts and the complete 8 KiB cursor are
+        # needed to resume. Discard optional detail before touching progress.
+        for name in ("timings", "git_coordination", "fixed_identity", "repository", "base", "head"):
+            result.pop(name, None)
+            if len(review_runtime.canonical(result)) <= VIEW_LIMIT:
+                return result
+        progress = result.get("review_progress")
+        if progress:
+            for name, flag in (("excluded_questions", "excluded_questions_truncated"),
+                               ("read_evidence_ids", "read_evidence_truncated")):
+                while progress[name] and len(review_runtime.canonical(result)) > VIEW_LIMIT:
+                    progress[name].pop(0)
+                    progress[flag] = True
+            if len(review_runtime.canonical(result)) > VIEW_LIMIT:
+                progress.update(next_action="", next_action_truncated=True)
+        if len(review_runtime.canonical(result)) > VIEW_LIMIT:
+            raise ValueError("Status summary exceeds the bounded response size.")
     return result
 
 
@@ -977,6 +1050,7 @@ def capabilities(workspace=None, expected_payload_sha256=None, *, runtime_root=N
 
 
 def start(args):
+    import review_worklist
     import git_review_context as capture
     import git_support as git
     import group_context
@@ -996,6 +1070,7 @@ def start(args):
     owner = coordination.FileLock(path.with_suffix(".owner.lock"))
     if not owner.acquire(blocking=False):
         return status(root, identifier)
+    remote_token = git.CAPTURE_REMOTES.set({})
     try:
         if path.exists():
             old = coordination.read_json(path)
@@ -1045,6 +1120,7 @@ def start(args):
                    network_activity=manifest["network_activity"],
                    network_log=manifest["network_log"],
                    fixed_identity=fixed_identity(manifest),
+                   scope_digest=review_worklist.scope_digest(manifest),
                    risk_causality_policy=manifest["risk_causality_policy"],
                    risk_baseline_policy=manifest["risk_baseline_policy"],
                    release_inventory_policy=manifest["release_inventory_policy"],
@@ -1107,6 +1183,7 @@ def start(args):
                        "cleanup_seconds": time.perf_counter() - cleanup_started})
             raise
     finally:
+        git.CAPTURE_REMOTES.reset(remote_token)
         owner.release()
 
 
@@ -1865,9 +1942,15 @@ def verify_receipt(job):
     if (not report.is_absolute() or not project.is_absolute() or report.parent != expected
             or expected.resolve() != expected or not report.is_file()):
         raise ValueError("Published report must exist in this request's reviewed Repo/review-reports.")
-    body = report.read_text(encoding="utf-8")
-    checksum = hashlib.sha256(release_report.static_body(body).encode("utf-8")).hexdigest()
-    if checksum != job["report_static_sha256"]:
+    # Earlier receipts could hash literal CR in excerpts. Check the original
+    # bytes first and retain the existing CRLF editor compatibility.
+    body = report.read_bytes().decode("utf-8")
+    fixed = release_report.static_body(body)
+    expected_hash = job["report_static_sha256"]
+    if hashlib.sha256(fixed.encode("utf-8")).hexdigest() == expected_hash:
+        return
+    normalized = fixed.replace("\r\n", "\n")
+    if hashlib.sha256(normalized.encode("utf-8")).hexdigest() != expected_hash:
         raise ValueError("Published report static content changed; report was not replaced.")
 
 
@@ -1910,12 +1993,11 @@ def finish(root, identifier):
     path = job_path(root, identifier)
     with coordination.FileLock(path.with_suffix(".owner.lock")):
         job, context = metadata(root, identifier)
-        if job["state"] == "published":
-            verify_receipt(job)
-            return clean_published(root, identifier, context)
-        if job.get("planned_report") and Path(job["planned_report"]).is_file():
-            verify_receipt({**job, "report_path": job["planned_report"]})
-            update(root, identifier, state="published", phase="complete", report_path=job["planned_report"], finished_at_epoch=time.time())
+        report = verified_report(job)
+        if report:
+            if job["state"] != "published":
+                update(root, identifier, state="published", phase="complete", report_path=report,
+                       errors=[], error=None, finished_at_epoch=time.time())
             return clean_published(root, identifier, context)
         if job["state"] not in ("ready", "reviewing", "validating"):
             raise ValueError("Session cannot be published.")
@@ -1935,7 +2017,8 @@ def finish(root, identifier):
                    report_static_sha256=hashlib.sha256(release_report.static_body(body).encode("utf-8")).hexdigest(),
                    review_outcome=validated_outcome)
         def published(output):
-            update(root, identifier, state="published", phase="complete", report_path=str(output), finished_at_epoch=time.time())
+            update(root, identifier, state="published", phase="complete", report_path=str(output),
+                   errors=[], error=None, finished_at_epoch=time.time())
         began = time.perf_counter()
         try:
             active.check()
@@ -1946,9 +2029,10 @@ def finish(root, identifier):
                 raise ValueError("Captured entry Repo differs from this request's reviewed Repo.")
             update(root, identifier, state="validating", phase="validation")
             with active.activate():
-                report = release_report.publish_report(context, context / "review-result-draft.json",
+                release_report._publish_report(context, context / "review-result-draft.json",
                     retain_on_validation_error=True, on_stage=staged, on_published=published,
-                    on_review_outcome=reviewed, on_validation_metrics=measured, cleanup_context=False)
+                    on_review_outcome=reviewed, on_validation_metrics=measured, cleanup_context=False,
+                    verify_manifest=lambda manifest: receipt_anchors(job, manifest))
             update(root, identifier, metrics={**job.get("metrics", {}), **validation_metrics,
                                              "validation_publish_seconds": time.perf_counter() - began,
                                              "publish_verification_seconds": validation_metrics.get("validation_seconds", 0.0)})
@@ -1969,13 +2053,13 @@ def finish(root, identifier):
                     "terminal": False, "recoverable": True, "context_retained": True,
                     "errors": [error], "retry": "finish", "review_outcome": validated_outcome}, 3
         except release_report.DraftValidationError as exc:
-            update(root, identifier, state="reviewing", phase="draft-repair", errors=[str(exc)],
+            update(root, identifier, state="reviewing", phase="draft-repair", errors=[coordination.safe_error(exc)],
                    metrics={**job.get("metrics", {}), **validation_metrics,
                             "validation_publish_seconds": time.perf_counter() - began,
                                              "publish_verification_seconds": validation_metrics.get("validation_seconds", 0.0)})
             result = check(root, identifier)
             if not result["errors"]:
-                result["errors"] = [{"code": exc.code, "pointer": exc.pointer, "message": str(exc)}]
+                result["errors"] = [{"code": exc.code, "pointer": exc.pointer, "message": coordination.safe_error(exc)}]
             return {**result, "state": "reviewing", "phase": "draft-repair", "terminal": False,
                     "recoverable": True, "context_retained": True}, 3
         except BaseException as exc:
@@ -2045,6 +2129,8 @@ def parser():
     value.add_argument("--response-format", choices=("legacy", "auto"), default="legacy")
     value.add_argument("--updates-file", type=Path)
     value.add_argument("--summary", action="store_true")
+    value.add_argument("--outcome-cursor", help="Continue a verified published status --summary page.")
+    value.add_argument("--network-log-cursor", help="Read the saved network log with status --summary.")
     value.add_argument("--artifact")
     value.add_argument("--pointer", default="")
     value.add_argument("--offset", type=int, default=0)
@@ -2070,6 +2156,10 @@ def main(argv=None):
     began = time.perf_counter()
     draft_check = None
     try:
+        if args.outcome_cursor is not None and not (args.command == "status" and args.summary):
+            raise ValueError("--outcome-cursor requires status --summary.")
+        if args.network_log_cursor is not None and not (args.command == "status" and args.summary):
+            raise ValueError("--network-log-cursor requires status --summary.")
         if args.command == "capabilities":
             result = capabilities(args.workspace, args.expected_payload_sha256, runtime_root=args.runtime_root)
             context = None
@@ -2118,11 +2208,14 @@ def main(argv=None):
                     result = view_page(root, args.request_id, args.artifact, args.pointer,
                                        args.offset, args.page_size, args.string_offset)
             elif args.command == "status" and args.summary:
-                result = status_summary(root, args.request_id)
+                result = status_summary(root, args.request_id, outcome_cursor=args.outcome_cursor,
+                                        network_log_cursor=args.network_log_cursor)
             elif args.command == "status":
                 result = status(root, args.request_id)
             _, context = metadata(root, args.request_id) if args.command != "view" else (None, None)
-        if context and context.exists() and not read_only:
+        if not read_only and "publication_complete" in result and result.get("review_outcome"):
+            result = review_paging.publication_response(result, result["review_outcome"], VIEW_LIMIT)
+        elif context and context.exists() and not read_only:
             result = compact(result, context)
         output = json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n"
         if not read_only:

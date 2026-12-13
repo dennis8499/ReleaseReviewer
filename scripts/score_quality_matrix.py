@@ -68,6 +68,7 @@ def evaluate(matrix, reviews, artifact_root, *, required_models, required_cases,
         reasons.append(f"Required matrix cells differ: {len(expected - seen_cells)} missing, {len(seen_cells - expected)} unexpected.")
     output_samples, integrity_complete = [], True
     root = Path(artifact_root).resolve()
+    case_sources = {}
     for sample in samples:
         identifier = sample["id"]
         semantic = scored.get(identifier)
@@ -78,6 +79,14 @@ def evaluate(matrix, reviews, artifact_root, *, required_models, required_cases,
         if not valid_report:
             reasons.append(identifier + ": saved report is missing or changed.")
             integrity_complete = False
+        elif not runner.source_proven(sample, report.read_text(encoding="utf-8", errors="replace")):
+            reasons.append(identifier + ": fixed source identity or local-only capture is unproven.")
+            integrity_complete = False
+        else:
+            source = sample["source_proof"]["expected"]
+            if case_sources.setdefault(sample["case"], source) != source:
+                reasons.append(identifier + ": samples of the same case used different source versions.")
+                integrity_complete = False
         if (sample.get("exit_code") != 0 or sample.get("report_created") is not True
                 or sample.get("secret_leak") is not False or sample.get("error")):
             reasons.append(identifier + ": execution/report/secret integrity gate failed.")
@@ -153,7 +162,7 @@ def main(argv=None):
     parser.add_argument("--matrix", type=Path, required=True)
     parser.add_argument("--scores", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--case", action="append", choices=runner.create_quality_fixture.CASES, dest="cases")
+    parser.add_argument("--case", action="append", choices=runner.create_quality_fixture.ALL_CASES, dest="cases")
     args = parser.parse_args(argv)
     try:
         if args.output.resolve() in (args.matrix.resolve(), args.scores.resolve()):

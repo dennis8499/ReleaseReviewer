@@ -12,6 +12,135 @@ LIMIT = 24 * 1024
 PAGE_LIMIT = LIMIT - 2048
 
 
+def cleanup_fields(record, *, summary=False):
+    """Keep retry signals without copying an unbounded fetch log into each page."""
+    fields = {}
+    if "cleanup_pending" in record:
+        fields["cleanup_pending"] = record["cleanup_pending"]
+    if record.get("cleanup_pending") and record.get("cleanup_error"):
+        fields["cleanup_error"] = coordination.safe_error(record["cleanup_error"])[:512]
+    log = record.get("network_log")
+    if not isinstance(log, dict):
+        log = record
+    flags = {key: True for key in ("private_ref_cleanup_pending", "repository_private_ref_cleanup_pending")
+             if log.get(key)}
+    if flags:
+        if summary:
+            fields.update(flags)
+        else:
+            fields["network_log"] = flags
+    return fields
+
+
+def network_fields(job):
+    return {key: job[key] for key in ("network_activity", "network_log") if key in job}
+
+
+def _log_binding(record):
+    # Bind the actual serialization, including the ordering of keys used for offsets.
+    return coordination.digest(["network_log", record["request_id"],
+                                review_runtime.canonical(record["network_log"]).decode("utf-8")])
+
+
+def _defer_log(page, source, summary):
+    page.pop("network_log", None)
+    page.update(cleanup_fields(source, summary=summary))
+    page.update(network_log_paged=True, next_network_log_cursor=_log_binding(source) + ".0")
+
+
+def _add_chunk(page, raw, cursor, binding, kind):
+    field = kind + "_json_chunk"
+    following = "next_" + kind + "_cursor"
+    offset = 0
+    if cursor is not None:
+        token, _, position = cursor.partition(".")
+        if token != binding or not position.isascii() or not position.isdecimal() or len(position) > 16:
+            raise ValueError(f"Invalid or stale published {kind} cursor.")
+        offset = int(position)
+        if offset >= len(raw):
+            raise ValueError(f"Published {kind} cursor exceeds the saved result.")
+    page[following] = f"{binding}.{len(raw)}"
+    page[field] = ""
+    available = PAGE_LIMIT - len(review_runtime.canonical(page))
+    # Measure the escaped string in its final UTF-8 JSON envelope.
+    lo, hi = 0, min(available, len(raw) - offset)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(review_runtime.canonical(raw[offset:offset + mid])) - 2 <= available:
+            lo = mid
+        else:
+            hi = mid - 1
+    if not lo:
+        raise ValueError("Cannot fit published receipt text into one page.")
+    page[field] = raw[offset:offset + lo]
+    offset += lo
+    page[following] = f"{binding}.{offset}" if offset < len(raw) else None
+    return page
+
+
+def network_log_page(job, cursor):
+    """Called only after the report receipt has been verified."""
+    if job.get("network_log") is None:
+        raise ValueError("This receipt has no network log.")
+    page = {"schema": "ReleaseReviewNetworkLogPage/v1", "request_id": job["request_id"],
+            "state": job["state"], "publication_complete": job["state"] == "published",
+            "network_log_paged": True, **cleanup_fields(job, summary=True)}
+    if "network_activity" in job:
+        page["network_activity"] = job["network_activity"]
+    raw = review_runtime.canonical(job["network_log"]).decode("utf-8")
+    return _add_chunk(page, raw, cursor, _log_binding(job), "network_log")
+
+
+def publication_response(result, outcome, limit, *, cursor=None, summary=False):
+    """Keep a complete outcome inline when only the network log exceeds the limit."""
+    if result.get("network_log") is None:
+        result = {**result, "network_log_available": False}
+    if cursor is None:
+        if len(review_runtime.canonical(result)) <= limit:
+            return result
+        if result.get("network_log") is not None:
+            compact = result.copy()
+            _defer_log(compact, result, summary)
+            if len(review_runtime.canonical(compact)) <= limit:
+                return compact
+    return published_page(result, outcome, cursor, summary=summary)
+
+
+def published_page(result, outcome, cursor=None, *, summary=False):
+    """Page the verified job receipt without creating artifacts in a cleaned session."""
+    raw = review_runtime.canonical(outcome).decode("utf-8")
+    binding = coordination.digest([result["request_id"], outcome])
+
+    # A projection must never look like a complete, gap-free v1 receipt.
+    projection = {key: outcome[key] for key in (
+        "review_complete", "review_status", "outcome_available", "release_assessment",
+        "environment_status", "pending_count", "pending_confirmation_count", "blocker_count"
+    ) if key in outcome}
+    projection.update(outcome_paged=True, gap_count=len(outcome["gaps"]))
+    projection["remaining_counts"] = {k: len(v) for k, v in outcome.get("remaining", {}).items()
+                                      if isinstance(v, list)}
+    keys = ("schema", "request_id", "state", "phase", "report_path", "report_static_sha256",
+            "publication_complete", "check_passed", "precheck_passed",
+            "evidence_verified", "evidence_validation", "git_commands", "draft_check")
+    page = {key: result[key] for key in keys if key in result}
+    page.update(cleanup_fields(result, summary=summary))
+    if "check_passed" in result:
+        page["errors"] = []
+    if summary:
+        page["publication"] = {**result["publication"], "review_outcome": projection}
+        page["counts"] = result.get("counts")
+        page["review_progress"] = None
+    else:
+        page.update(review_outcome=projection, **projection)
+    page["outcome_paged"] = True
+    page.update(network_fields(result))
+    if result.get("network_log") is None:
+        page["network_log_available"] = False
+    elif len(review_runtime.canonical(page)) > PAGE_LIMIT - 1024:
+        _defer_log(page, result, summary)
+    return _add_chunk(page, raw, cursor, binding, "outcome")
+
+
 class PagingIntegrityError(RuntimeError):
     """An owned checkpoint or evidence artifact failed validation."""
 

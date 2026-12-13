@@ -354,7 +354,10 @@ class SessionFlowTests(RepoTest):
                 draft["report_layout"] = "engineering-review/v2"
                 if with_blocker:
                     draft["code_risks"] = [risk_item(manifest)]
-                report = release_report.publish_report(context, save_draft(context, draft))
+                save_draft(context, draft)
+                published, code = flow.finish(Path(started["runtime_root"]), started["request_id"])
+                self.assertEqual(0, code)
+                report = Path(published["report_path"])
                 body = report.read_text(encoding="utf-8")
                 import re
                 self.assertEqual(expected, re.findall(r"^## (.+)$", body, re.M))

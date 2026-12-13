@@ -148,6 +148,15 @@ class ProofTests(unittest.TestCase):
         with self.assertRaisesRegex(ci.ProofError, "Unsupported repository"):
             ci.config("owner/unrelated-project")
 
+    def test_release_list_follows_pagination_and_rejects_wrapped_data(self):
+        api = ci.GitHub("owner/ReleaseReviewer", "never-sent")
+        rows = [{"id": i} for i in range(101)]
+        with mock.patch.object(api, "request", side_effect=[rows[:100], rows[100:]]) as request:
+            self.assertEqual(rows, api.pages("releases", "releases"))
+            self.assertEqual("releases?per_page=100&page=2", request.call_args.args[0])
+        with mock.patch.object(api, "request", return_value={"releases": []}), self.assertRaises(ci.ProofError):
+            api.pages("releases", "releases")
+
     def test_checksums_cover_exact_asset_inventory_and_bytes(self):
         data = b"archive"
         checksum = f"{ci.digest(data)}  release.zip\n".encode()
@@ -212,9 +221,10 @@ class PublicationTests(unittest.TestCase):
         self.source = {"repository": "owner/ReleaseReviewer", "sha": "a" * 40, "version": "1.2.3"}
         self.files = {"fixture.zip": b"release bytes"}
         self.release = {"id": 1, "draft": False, "prerelease": False, "html_url": "https://github.com/owner/ReleaseReviewer/releases/tag/v1.2.3", "upload_url": "https://uploads.github.com/repos/owner/ReleaseReviewer/releases/1/assets{?name}"}
+        self.release.update(tag_name="v1.2.3", target_commitish=self.source["sha"])
         self.assets = [{"id": 2, "name": next(iter(self.files))}]
         self.api = mock.Mock()
-        self.api.pages.side_effect = lambda *args: list(self.assets)
+        self.api.pages.side_effect = lambda path, key: [self.release] if key == "releases" else list(self.assets)
         def request(path, method="GET", data=None, **kwargs):
             if path.startswith("git/ref/"):
                 return {"object": {"type": "commit", "sha": self.source["sha"]}}
@@ -248,12 +258,46 @@ class PublicationTests(unittest.TestCase):
         self.assertFalse(self.release["draft"])
         self.assertTrue(any(call.args[1:2] == ("PATCH",) for call in self.api.request.call_args_list))
 
+    def test_draft_lookup_does_not_depend_on_published_tag_endpoint(self):
+        request = self.api.request.side_effect
+        self.api.request.side_effect = lambda path, *a, **kw: (
+            None if path.startswith("releases/tags/") else request(path, *a, **kw))
+        self.release["draft"] = True
+        drafts = [self.release]
+        self.api.pages.side_effect = lambda path, key: drafts if key == "releases" else self.assets
+        for conflict in (dict(self.release, id=3), dict(self.release, target_commitish="f" * 40)):
+            drafts[:] = [self.release, conflict] if conflict["id"] == 3 else [conflict]
+            with self.assertRaises(ci.ProofError):
+                ci.publish_assets(self.api, "v1.2.3", self.source, self.files, proof_run_id=10)
+            self.assertTrue(self.release["draft"])
+        drafts[:] = [self.release]
+        ci.publish_assets(self.api, "v1.2.3", self.source, self.files, proof_run_id=10)
+        self.assertFalse(self.release["draft"])
+        self.assertFalse(any(c.args[1:2] == ("POST",) for c in self.api.request.call_args_list))
+
+    def test_new_corrupt_upload_is_rejected_before_publication(self):
+        request = self.api.request.side_effect
+        self.release["draft"] = True
+        self.assets.clear()
+        def corrupt(path, method="GET", data=None, **kwargs):
+            if path.startswith("https://uploads."):
+                self.assets.append({"id": 2, "name": "fixture.zip"})
+                return self.assets[0]
+            if path == "releases/assets/2":
+                return b"wrong bytes"
+            return request(path, method, data, **kwargs)
+        self.api.request.side_effect = corrupt
+        with self.assertRaises(ci.ProofError):
+            ci.publish_assets(self.api, "v1.2.3", self.source, self.files)
+        self.assertTrue(self.release["draft"])
+        self.assertFalse(any(c.args[1:2] == ("PATCH",) for c in self.api.request.call_args_list))
+
     def test_partial_draft_upload_resumes_only_missing_assets(self):
         files = {"one.zip": b"one", "two.zip": b"two"}
         assets = []
         release = dict(self.release, draft=True)
         api = mock.Mock()
-        api.pages.side_effect = lambda *args: list(assets)
+        api.pages.side_effect = lambda path, key: [release] if key == "releases" else list(assets)
         fail_once = [True]
         def request(path, method="GET", data=None, **kwargs):
             if path.startswith("git/ref/"):
@@ -286,6 +330,7 @@ class PublicationTests(unittest.TestCase):
 
     def test_new_release_notes_include_verified_source_ci_and_hash_inventory(self):
         request = self.api.request.side_effect
+        self.api.pages.side_effect = lambda path, key: [] if key == "releases" else list(self.assets)
         created = []
         def create(path, method="GET", data=None, **kwargs):
             if path.startswith("releases/tags/"):
@@ -294,6 +339,7 @@ class PublicationTests(unittest.TestCase):
                 return {"body": "Generated changes"}
             if path == "releases" and method == "POST":
                 created.append(data)
+                self.release.update(data)
                 return self.release
             return request(path, method, data, **kwargs)
         self.api.request.side_effect = create

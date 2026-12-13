@@ -108,7 +108,7 @@ def create_session(requested: str | Path | None = None, *, runtime_root=None, re
     return resolved
 
 
-def _owned_session(requested: str | Path) -> Path | None:
+def _owned_session(requested: str | Path, *, standalone=False) -> Path | None:
     raw = Path(requested).expanduser().absolute()
     if not raw.exists() and not raw.is_symlink():
         return None
@@ -130,6 +130,8 @@ def _owned_session(requested: str | Path) -> Path | None:
                     or not isinstance(early.get("token"), str)
                     or not TOKEN_PATTERN.fullmatch(early["token"])):
                 raise SessionError("Review session ownership differs.")
+            if standalone:
+                raise ValueError("受管工作須由 review_session.py finish 發布，請使用原本的 runtime root 與 request ID。")
             return resolved
     root = temp_root()
     resolved = _path_in_temp(raw, root)
@@ -253,9 +255,9 @@ def cleanup_session(requested: str | Path) -> bool:
     return True
 
 
-def validate_session(requested: str | Path) -> Path:
+def validate_session(requested: str | Path, *, standalone=False) -> Path:
     """Return a session path only when its owner marker and location are valid."""
-    path = _owned_session(requested)
+    path = _owned_session(requested, standalone=standalone)
     if path is None:
         raise SessionError(f"審查暫存目錄已不存在或缺少所有權標記：{requested}")
     return path

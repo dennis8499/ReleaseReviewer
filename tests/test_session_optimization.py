@@ -642,11 +642,14 @@ class SessionOptimizationTests(RepoTest):
         path = context / "manifest.json"
         manifest = json.loads(path.read_text(encoding="utf-8"))
         manifest.pop("validation_policy")
+        manifest.pop("scope_policy", None)
+        manifest.pop("line_policy", None)
         manifest["repositories"][0].pop("validation_receipt")
         path.write_text(json.dumps(manifest), encoding="utf-8")
         job_path = flow.job_path(root, identifier)
         job = coordination.read_json(job_path)
         job.pop("snapshot_receipts")
+        job.pop("scope_digest", None)
         coordination.atomic(job_path, job)
         with patch.object(frozen_evidence, "validate", wraps=frozen_evidence.validate) as validate:
             result = flow.step(root, identifier, [{"id": "read", "op": "read", "path": "src/service.py"}])

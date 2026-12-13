@@ -203,8 +203,9 @@ class GitHub:
         while True:
             separator = "&" if "?" in path else "?"
             result = self.request(f"{path}{separator}per_page=100&page={page}")
-            if key == "assets" and re.fullmatch(r"releases/\d+/assets", path):
-                require(isinstance(result, list), "Incomplete GitHub release asset list response")
+            if ((key == "assets" and re.fullmatch(r"releases/\d+/assets", path))
+                    or (key == "releases" and path == "releases")):
+                require(isinstance(result, list), "Incomplete GitHub release list response")
                 batch = result
             else:
                 require(isinstance(result, dict) and isinstance(result.get(key), list), "Incomplete GitHub list response")
@@ -344,11 +345,41 @@ def validate_tag_target(api, tag, source):
             "Release source is no longer contained in current main")
 
 
+def find_release(api, tag, source):
+    release = api.request("releases/tags/" + urllib.parse.quote(tag, safe=""))
+    # The tag endpoint is documented for published releases. A retry may have
+    # only a draft, including one on a later page of the authenticated list.
+    if release is None or release["draft"]:
+        matches = [item for item in api.pages("releases", "releases") if item["tag_name"] == tag]
+        require(len(matches) <= 1, "Ambiguous releases for this tag")
+        if release is not None:
+            require(matches and matches[0]["id"] == release["id"], "Draft identity changed during lookup")
+        release = matches[0] if matches else None
+    if release is not None:
+        require(release["tag_name"] == tag, "Existing release tag differs")
+        if release["draft"]:
+            require(release.get("target_commitish") == source["sha"], "Draft release source differs")
+    return release
+
+
+def verify_assets(api, release, files, *, complete):
+    assets = api.pages(f"releases/{release['id']}/assets", "assets")
+    names = {asset["name"] for asset in assets}
+    require(len(names) == len(assets), "Duplicate release assets")
+    require(names <= set(files), "Existing release has unexpected assets")
+    if complete:
+        require(names == set(files), "Release has missing assets")
+    for asset in assets:
+        data = api.request(f"releases/assets/{asset['id']}", raw=True)
+        require(isinstance(data, bytes) and data == files[asset["name"]],
+                "Release asset conflicts: " + asset["name"])
+    return names
+
+
 def publish_assets(api, tag, source, files, *, proof_run_id=None):
     validate_checksums(files)
     validate_tag_target(api, tag, source)
-    path = "releases/tags/" + urllib.parse.quote(tag, safe="")
-    release = api.request(path)
+    release = find_release(api, tag, source)
     expected_prerelease = release_is_prerelease(source["repository"], source["version"])
     if release is None:
         require(proof_run_id, "New release requires its verified CI run ID")
@@ -362,27 +393,19 @@ def publish_assets(api, tag, source, files, *, proof_run_id=None):
                         "".join(f"| `{name}` | `{digest(data)}` | {len(data)} |\n" for name, data in sorted(files.items())))
         release = api.request("releases", "POST", {"tag_name": tag, "target_commitish": source["sha"],
                               "name": tag, "body": notes["body"] + verification, "draft": True, "prerelease": expected_prerelease})
+        require(release["draft"] and release["tag_name"] == tag and release["target_commitish"] == source["sha"],
+                "Created draft does not match the validated source")
     require(bool(release.get("prerelease")) == expected_prerelease, "Existing release prerelease status conflicts with version")
-    existing = api.pages(f"releases/{release['id']}/assets", "assets")
-    require(len({a["name"] for a in existing}) == len(existing), "Duplicate release assets")
-    require(set(a["name"] for a in existing) <= set(files), "Existing release has unexpected assets")
-    if not release["draft"]:
-        require(set(a["name"] for a in existing) == set(files), "Published release has missing assets; refusing mutation")
-    for asset in existing:
-        data = api.request(f"releases/assets/{asset['id']}", raw=True, content_type=None)
-        # GitHub's asset endpoint needs octet-stream Accept for binary downloads.
-        require(isinstance(data, bytes) and data == files[asset["name"]], "Existing release asset conflicts: " + asset["name"])
-    for name in sorted(set(files) - {a["name"] for a in existing}):
-        upload = release["upload_url"].split("{", 1)[0] + "?name=" + urllib.parse.quote(name, safe="")
-        api.request(upload, "POST", files[name], content_type="application/octet-stream")
     if release["draft"]:
+        existing = verify_assets(api, release, files, complete=False)
+        for name in sorted(set(files) - existing):
+            upload = release["upload_url"].split("{", 1)[0] + "?name=" + urllib.parse.quote(name, safe="")
+            api.request(upload, "POST", files[name], content_type="application/octet-stream")
+        verify_assets(api, release, files, complete=True)
+        validate_tag_target(api, tag, source)
         release = api.request(f"releases/{release['id']}", "PATCH", {"draft": False})
-    # Do not call success until the formal assets have been downloaded and compared.
-    actual = api.pages(f"releases/{release['id']}/assets", "assets")
-    require(len(actual) == len(files) and set(a["name"] for a in actual) == set(files), "Final release inventory differs")
-    for asset in actual:
-        data = api.request(f"releases/assets/{asset['id']}", raw=True)
-        require(data == files[asset["name"]], "Public asset download differs: " + asset["name"])
+        require(not release["draft"] and release["tag_name"] == tag, "Release was not published as requested")
+    verify_assets(api, release, files, complete=True)
     return {"tag": tag, "sha": source["sha"], "url": release["html_url"], "ci_run_id": proof_run_id,
             "assets": {name: {"sha256": digest(data), "bytes": len(data)} for name, data in files.items()}}
 

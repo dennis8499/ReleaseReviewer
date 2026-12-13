@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import git_support as git
+import evidence
 import group_context
 import review_session
 import review_worklist
@@ -168,6 +169,7 @@ def build_manifest(args: argparse.Namespace) -> dict:
     activity_token = git.NETWORK_ACTIVITY.set(git.empty_network_activity())
     log_token = git.NETWORK_LOG.set(git.empty_network_log())
     phase_token = git.CAPTURE_PHASE.set("local-preflight")
+    remote_token = git.CAPTURE_REMOTES.set(git.CAPTURE_REMOTES.get() or {})
     try:
         return _build_manifest(args)
     except (OSError, ValueError, git.ReviewContextError) as exc:
@@ -179,6 +181,7 @@ def build_manifest(args: argparse.Namespace) -> dict:
         git.NETWORK_ACTIVITY.reset(activity_token)
         git.NETWORK_LOG.reset(log_token)
         git.CAPTURE_PHASE.reset(phase_token)
+        git.CAPTURE_REMOTES.reset(remote_token)
 
 
 def _build_manifest(args: argparse.Namespace) -> dict:
@@ -335,6 +338,8 @@ def _build_manifest(args: argparse.Namespace) -> dict:
             "context_gaps": sorted(set(gaps)), "context_complete": not gaps,
             "context_dir": str(session), "git_timeout": timeout,
             "snapshot_policy": frozen_evidence.POLICY,
+            "scope_policy": review_worklist.SCOPE_POLICY,
+            "line_policy": evidence.GIT_LINES,
             "validation_policy": frozen_evidence.RECEIPT_POLICY,
             "capture_completed_at": datetime.now(timezone.utc).isoformat(),
             "workspace_instructions": workspace_instructions,

@@ -25,7 +25,8 @@ import review_session
 import review_worklist
 import merge_parent_coverage
 import coverage_policy
-from review_worklist import expected_coverage
+from review_worklist import expected_coverage, risk_prose
+from review_redaction import configuration_key, multiline_bearer_lines, redact
 
 PRIORITIES = ("P0", "P1")
 CONFIG_KINDS = {"config-key", "environment-variable", "config-file"}
@@ -91,6 +92,9 @@ def validate_citations(items, manifest, context, *, snapshots=None, analyses=Non
     draft_require(isinstance(items, list), "evidence 必須是陣列。")
     snapshots = {} if snapshots is None else snapshots
     analyses = {} if analyses is None else analyses
+    cache = ev._cache(manifest, context)
+    indexes = cache["path_indexes"] if cache is not None else {}
+    catalog = {r["id"]: r for r in manifest["repositories"]}
     cleaned = []
     for item in items:
         draft_require(isinstance(item, dict), "證據必須是物件。")
@@ -101,7 +105,6 @@ def validate_citations(items, manifest, context, *, snapshots=None, analyses=Non
         path = item.get("path")
         draft_require(isinstance(ref, str) and ev.SHA.fullmatch(ref), "證據必須含完整 SHA。")
         draft_require(ev.safe_path(path), "證據路徑必須是安全的 Repo 相對路徑。")
-        catalog = {r["id"]: r for r in manifest["repositories"]}
         draft_require(repo in catalog, "證據 Repo 不在固定 catalog。")
         draft_require(isinstance(source, str) and source in {
             "base", "head", "merge-base", "merge-preview", "merge-parent", "supporting"}, "未知的證據來源。")
@@ -123,6 +126,8 @@ def validate_citations(items, manifest, context, *, snapshots=None, analyses=Non
             reference = fixed[source]
         ev.require(isinstance(reference, str) and ev.SHA.fullmatch(reference), "固定來源版本無效。")
         draft_require(ref == reference, "證據 SHA 與固定來源不符。")
+        draft_require(ev.catalog_blob(catalog[repo], ref, path, indexes) is not False,
+                      "證據路徑不在指定版本的檔案清單內。")
         # Source resolution and Git failures remain fatal; only the draft checks above
         # are repairable. The evidence cache repeats source/ref/path checks on hits.
         metadata = ev.blob_metadata(manifest, context, source, path, ref, repo)
@@ -142,10 +147,11 @@ def validate_citations(items, manifest, context, *, snapshots=None, analyses=Non
         if (source == "merge-preview" or all_sources) and not metadata["binary"]:
             key = (repo, source, ref, path, start, end)
             if key not in snapshots:
-                analysis_key = (metadata["content_sha256"], preview_classification(path))
+                policy = ev.line_policy(manifest)
+                analysis_key = (metadata["content_sha256"], policy, preview_classification(path))
                 if analysis_key not in analyses:
-                    analyses[analysis_key] = preview_analysis(content, path)
-                snapshots[key] = preview_snapshot(content, path, start, end, analysis=analyses[analysis_key])
+                    analyses[analysis_key] = preview_analysis(content, path, policy=policy)
+                snapshots[key] = preview_snapshot(content, path, start, end, analysis=analyses[analysis_key], policy=policy)
             citation.update(snapshots[key])
             if all_sources and "excerpt" not in citation and "snapshot_note" not in citation:
                 if not metadata["line_count"]:
@@ -166,17 +172,24 @@ def preview_classification(path):
         return "private"
     if suffix == ".json":
         return "json"
-    if suffix in {".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".config", ".env"} or Path(path).name.startswith(".env"):
+    if suffix == ".xml":
+        return "xml"
+    if suffix in {".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".config", ".env",
+                  ".jsonc", ".properties"} or Path(path).name.startswith(".env"):
         return "configuration"
     return "code"
 
 
-def preview_analysis(content, path):
+def preview_analysis(content, path, *, policy=ev.GIT_LINES):
     """Classify the full file once, before selecting any citation range."""
     decoded = content.decode("utf-8", errors="replace")
     classification = preview_classification(path)
-    if re.search(r"(?i)BEGIN.*PRIVATE.*KEY", decoded) or classification == "private":
+    if re.search(r"(?i)BEGIN[^\r\n]{0,96}PRIVATE[^\r\n]{0,24}KEY", decoded) or classification == "private":
         return {"kind": "private"}
+    if classification == "xml" and re.search(
+            r"(?i)<(?:[\w.-]+:)?(?:configuration|appSettings|connectionStrings|properties|settings|beans|datasource)\b"
+            r"|<(?:add|property|entry)\b[^>]*\b(?:key|name)\s*=", decoded):
+        classification = "configuration"
     if classification in {"json", "configuration"}:
         keys = set()
         def collect(value):
@@ -193,12 +206,12 @@ def preview_analysis(content, path):
             except ValueError:
                 pass
         return {"kind": "configuration", "configuration_keys": sorted(keys)}
-    return {"kind": "code", "decoded": decoded}
+    return {"kind": "code", "bearer_lines": multiline_bearer_lines(decoded, legacy=policy != ev.GIT_LINES)}
 
 
-def preview_snapshot(content, path, start, end, *, analysis=None):
+def preview_snapshot(content, path, start, end, *, analysis=None, policy=ev.GIT_LINES):
     """Keep cited code after owned objects are cleaned; omit configuration values."""
-    analysis = preview_analysis(content, path) if analysis is None else analysis
+    analysis = preview_analysis(content, path, policy=policy) if analysis is None else analysis
     if analysis["kind"] == "private":
         return {"snapshot_note": "認證／私鑰內容已省略，保留原始內容 SHA-256。"}
     if analysis["kind"] == "configuration":
@@ -208,13 +221,13 @@ def preview_snapshot(content, path, start, end, *, analysis=None):
         return {}
     sensitive = re.compile(r"(?i)password|passwd|pwd|token|secret|api.?key|access.?key|private.?key|"
                            r"credential|authorization|connection.?string|data\s*source|initial\s*catalog|"
-                           r"server\s*=|host\s*=|begin.*private.*key")
+                           r"server\s*=|host\s*=")
     excerpt = []
-    if "lines" not in analysis:
-        analysis["lines"] = analysis["decoded"].splitlines()
-    for number, line in enumerate(analysis["lines"][start - 1:end], start):
-        safe = "[含認證或連線設定的行已省略]" if sensitive.search(line) else redact(line)
-        excerpt.append(f"{number}: {safe}")
+    for row in ev.text_lines(content, start, end, policy=policy, line_cache=analysis):
+        number, line = row["line"], row["text"]
+        hidden = number in analysis["bearer_lines"] or sensitive.search(line)
+        safe = "[含認證或連線設定的行已省略]" if hidden else redact(line)
+        excerpt.append(f"{number}: " + safe.replace("\r", r"\r"))
     return {"excerpt": excerpt}
 
 
@@ -278,6 +291,7 @@ def validate_result(draft, manifest, context, *, on_metrics=None):
 def _validate_result(draft, manifest, context):
     snapshots = {}
     analyses = {}
+    index = review_worklist.ValidationIndex(manifest)
 
     def cached_citations(items, manifest, context, *, all_sources=False, require_ranges=False):
         return validate_citations(items, manifest, context, snapshots=snapshots, analyses=analyses,
@@ -287,7 +301,7 @@ def _validate_result(draft, manifest, context):
                "結果須使用 ReleaseReviewDraft/v3。")
     draft_require(not draft.get("checklist"), "初始 Checklist 由 helper 產生，不能預填已確認。")
     layout = draft.get("report_layout")
-    draft_require(layout in (None, "engineering-review/v1", "engineering-review/v2"), "不支援的 report_layout。")
+    draft_require(layout in review_worklist.LAYOUTS, "不支援的 report_layout。")
     result = {"schema": "ReleaseReviewReport/v3", "summary": text(draft.get("summary"), "summary")}
     policy = manifest.get("risk_causality_policy")
     if policy is not None:
@@ -370,17 +384,17 @@ def _validate_result(draft, manifest, context):
         technical = item.get("technical_details", {})
         draft_require(isinstance(technical, dict), "technical_details 必須為物件。")
         risk["technical_details"] = {key: text(technical.get(key, "未提供"), f"technical_details.{key}")
-                                     for key in ("explanation", "impact_scope", "engineering_fix")}
+                                     for key in review_worklist.TECHNICAL_FIELDS}
         for key in ("expected", "actual"):
             risk[key] = text(item.get(key, "未提供"), key)
-        if layout in ("engineering-review/v1", "engineering-review/v2"):
+        if layout:
             draft_require("scenario" in item and risk["scenario"] != "未提供" and
                           all(key in technical and value != "未提供" for key, value in risk["technical_details"].items()),
                           "新草稿須完整填 scenario 與 technical_details.explanation／impact_scope／engineering_fix；未提供僅供舊草稿相容。")
         if layout == "engineering-review/v2":
-            draft_require(all(key in item and risk[key] != "未提供" for key in ("expected", "actual")),
+            draft_require(all(key in item and risk[key] != "未提供" for key in review_worklist.risk_layout_fields(layout)),
                           "新草稿須完整填 expected／actual；未提供僅供舊草稿相容。")
-            prose = [risk[key] for key in ("blocking_reason", "trigger", "impact", "recommendation", "scenario", "expected", "actual")]
+            prose = [risk[key] for key in review_worklist.RISK_PROSE_FIELDS]
             draft_require(all(risk_prose(value) for value in prose + list(risk["technical_details"].values())),
                           "新草稿的問題說明須含實質內容，不能只有未重現標記。")
         draft_require(risk["scenario_source"] in {"code-derived", "reproduced"}, "情境來源無效。")
@@ -390,9 +404,9 @@ def _validate_result(draft, manifest, context):
                                             require_ranges=layout == "engineering-review/v2")
         if manifest.get("risk_causality_policy") is not None:
             risk["diff_roots"], risk["final_absence"] = review_worklist.validate_risk_links(
-                item, manifest, risk["evidence"], require=draft_require)
+                item, manifest, risk["evidence"], require=draft_require, index=index)
             risk["diff_reason"] = item["diff_reason"]
-        baseline_reason = review_worklist.validate_risk_baseline(item, manifest, risk["evidence"], require=draft_require)
+        baseline_reason = review_worklist.validate_risk_baseline(item, manifest, risk["evidence"], require=draft_require, index=index)
         if baseline_reason is not None:
             risk["baseline_reason"] = baseline_reason
         draft_require(any(e["repo"] == "entry" and e["path"] in reviewed for e in risk["evidence"]),
@@ -419,7 +433,7 @@ def _validate_result(draft, manifest, context):
             if "api" in required_categories and resource_rules.new_definition_needs_preview(field, change):
                 draft_require(final_pair[0] == "merge-preview", "新增 API、設定檔或資料表定義須有乾淨合併預覽。")
             change["evidence"] = cached_citations(item.get("evidence", []), manifest, context)
-            change["diff_roots"] = review_worklist.validate_diff_roots(item, manifest, change["evidence"], require=draft_require)
+            change["diff_roots"] = review_worklist.validate_diff_roots(item, manifest, change["evidence"], require=draft_require, index=index)
             change["diff_reason"] = item.get("diff_reason", "未提供")
             draft_require(any(e["repo"] == "entry" and (e["source"], e["ref"]) == final_pair for e in change["evidence"]),
                        "新增依賴須引用最終受審版本中的使用、目標或部署定義位置。")
@@ -533,23 +547,6 @@ def _validate_result(draft, manifest, context):
     return result
 
 
-def redact(value):
-    """Remove common credential formats; reviewers must also omit secret values."""
-    if isinstance(value, list):
-        return [redact(v) for v in value]
-    if isinstance(value, dict):
-        return {k: redact(v) for k, v in value.items()}
-    if not isinstance(value, str):
-        return value
-    value = re.sub(r"(?is)-----BEGIN[^\r\n]*PRIVATE KEY-----.*?-----END[^\r\n]*PRIVATE KEY-----",
-                   "[私鑰內容已省略]", value)
-    value = re.sub(r"(?i)(\b(?:password|passwd|pwd|token|api[_-]?key|secret|access[_-]?key)\b"
-                   r"\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|[^;,\s&]+)",
-                   r"\1[已遮蔽]", value)
-    value = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@", r"\1[已遮蔽]@", value)
-    return re.sub(r"(?i)(\bBearer\s+)\S+", r"\1[已遮蔽]", value)
-
-
 def cell(value):
     return str(value).replace("|", r"\|").replace("\r", " ").replace("\n", " ")
 
@@ -560,11 +557,6 @@ def code_span(value):
     fence = "`" * (longest + 1)
     padding = " " if value.startswith("`") or value.endswith("`") else ""
     return fence + padding + value + padding + fence
-
-
-def risk_prose(value):
-    """The renderer owns the single canonical inference note for each finding."""
-    return value.replace("依程式推導，未實際重現。", "").strip()
 
 
 def paragraphs(*values):
@@ -843,6 +835,18 @@ def _render_legacy(result, *, sectioned=False):
                      if line or not index or lines[index - 1])
 
 
+def redact_result(validated):
+    """Derive display text from safe fields before freezing the publication receipt."""
+    result = redact(validated)
+    for source, change in zip(validated["config_changes"], result["config_changes"]):
+        if source["kind"] == "config-key":
+            change["name"] = configuration_key(source["name"])
+    result["checklist"] = resource_rules.build_checklist(result)
+    result["review_gaps"] = review_gaps(result)
+    result["gap_count"] = len(result["review_gaps"])
+    return result
+
+
 def review_outcome(result):
     """Project the authoritative validation result, never infer from a draft."""
     return {"schema": "ReleaseReviewOutcome/v1", "outcome_available": True,
@@ -864,10 +868,18 @@ def review_outcome(result):
 def publish_report(context, draft_path, *, retain_on_validation_error=False,
                    on_stage=None, on_published=None, on_review_outcome=None,
                    on_validation_metrics=None, cleanup_context=True):
-    context = Path(context).expanduser().absolute()
+    """Public standalone v1 entry. Reject request-owned sessions before any cleanup."""
+    return _publish_report(context, draft_path, retain_on_validation_error=retain_on_validation_error,
+                           on_stage=on_stage, on_published=on_published, on_review_outcome=on_review_outcome,
+                           on_validation_metrics=on_validation_metrics, cleanup_context=cleanup_context,
+                           verify_manifest=None)
+
+
+def _publish_report(context, draft_path, *, retain_on_validation_error, on_stage, on_published,
+                    on_review_outcome, on_validation_metrics, cleanup_context, verify_manifest):
+    context = review_session.validate_session(context, standalone=verify_manifest is None)
     retain_context = False
     try:
-        context = review_session.validate_session(context)
         # Author-controlled input errors can be fixed without reading any Git
         # source. Check owned metadata first; owned integrity errors are never
         # reclassified as draft mistakes by the narrow read/parse handler.
@@ -883,10 +895,12 @@ def publish_report(context, draft_path, *, retain_on_validation_error=False,
             retain_context = bool(retain_on_validation_error)
             raise
         manifest = ev.load_manifest(context)
+        if verify_manifest is not None:
+            verify_manifest(manifest)
         try:
             # The facade's cheap check aggregates field mistakes before this
             # one full, independent source/citation validation.
-            result = redact(validate_result(draft, manifest, context, on_metrics=on_validation_metrics))
+            result = redact_result(validate_result(draft, manifest, context, on_metrics=on_validation_metrics))
         except DraftValidationError:
             if retain_on_validation_error:
                 coverage_policy.validate(manifest, context)
@@ -904,7 +918,7 @@ def publish_report(context, draft_path, *, retain_on_validation_error=False,
                 raise_publication_error(exc, destination, "create-directory")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         stem = f"release-review-{stamp}-{manifest['base_sha'][:8]}-{manifest['head_sha'][:8]}"
-        body = render_markdown(result)
+        body = render_markdown(result).replace("\r\n", "\n").replace("\r", r"\r")
         metadata = {"schema": result["schema"], **result["identity"],
                     "review_complete": result["review_complete"],
                     "release_assessment": result["release_assessment"],
@@ -984,12 +998,12 @@ def main(argv=None):
     except DraftValidationError as exc:
         if args.retain_on_validation_error:
             print(json.dumps({"context_dir": str(Path(args.context_dir).expanduser().absolute()),
-                              "context_retained": True, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+                              "context_retained": True, "error": redact(str(exc))}, ensure_ascii=False), file=sys.stderr)
             return 3
-        print(f"release-report: 未建立報告：{exc}", file=sys.stderr)
+        print(f"release-report: 未建立報告：{redact(str(exc))}", file=sys.stderr)
         return 2
     except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
-        print(f"release-report: 未建立報告：{exc}", file=sys.stderr)
+        print(f"release-report: 未建立報告：{redact(str(exc))}", file=sys.stderr)
         return 2
     print(json.dumps({"markdown_report": str(md)}, ensure_ascii=False))
     return 0

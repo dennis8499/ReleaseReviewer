@@ -110,7 +110,8 @@ class WindowsLongPathTests(RepoTest):
         runtime = self.root / "Unicode-\u6e2c\u8a66"
         suffix = Path("sessions") / ("a" * 32) / "repos/entry/snapshot.git/objects/pack" / ("snapshot-" + "0" * 40 + ".pack")
         remaining = final_pack_units - len(str(runtime / suffix).encode("utf-16-le")) // 2
-        self.assertGreater(remaining, 4)
+        self.assertGreater(remaining, 4, "The temporary root is too long for the requested pack length. "
+                           "Run the tests with a shorter process-local TMPDIR, TEMP and TMP outside Git.")
         # Match the failed production runtime's ten extra UTF-8 bytes from
         # five BMP Chinese characters without changing its UTF-16 depth.
         runtime /= "\u5c64\u6e2c\u8a66" + "x" * (remaining - 4)
@@ -187,6 +188,10 @@ class WindowsLongPathTests(RepoTest):
             self.assertTrue(result["complete"])
             self.assertEqual(1, result["search_activity"]["executed"])
             self.assertEqual(1, len(review_runtime.path_children(context / "searches", suffix=".json")))
+            retry = flow.step(root, identifier, [
+                {"id": "long-ledger-reuse", "op": "search", "source": "base", "query": "EXISTING_TIMEOUT"}])
+            self.assertEqual(1, retry["search_activity"]["cache_hits"])
+            self.assertEqual(0, retry["search_activity"]["executed"])
 
             manifest = evidence.load_manifest(context, full=False)
             save_draft(context, draft_for(manifest))

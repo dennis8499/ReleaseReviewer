@@ -1,4 +1,5 @@
 """Test isolation evidence and independent scoring without making model calls."""
+import base64
 import copy
 import hashlib
 import itertools
@@ -97,6 +98,12 @@ class IndependentScoringTests(unittest.TestCase):
             identifier = f"fixture-model-{condition}-{case}-01"
             relative = f"reports/{identifier}.md"
             payload = ("Synthetic scoring mechanics fixture: " + identifier).encode("utf-8")
+            source = {"base_sha": "a" * 40, "head_sha": "b" * 40, "peers": {"consumer": "c" * 40}}
+            control = condition == "no-skill"
+            if not control:
+                metadata = {**source, "repositories": [{"id": "entry", "name": "orders-service"},
+                    {"name": "consumer", "status": "captured", "ref": "c" * 40}]}
+                payload += b"\n<!-- release-review-report:" + base64.b64encode(json.dumps(metadata).encode()) + b" -->"
             (self.root / relative).write_bytes(payload)
             checksum = hashlib.sha256(payload).hexdigest()
             active = [] if condition == "no-skill" else [{"name": "release-reviewer", "enabled": True, "path_key": "1" * 64}]
@@ -104,9 +111,19 @@ class IndependentScoringTests(unittest.TestCase):
                      "expected_skill_key": None if condition == "no-skill" else "1" * 64,
                      "before": copy.deepcopy(active), "after": copy.deepcopy(active)}
             installed = None if condition == "no-skill" else ("c" * 64 if condition == "candidate" else "b" * 64)
+            counts = dict(fetch_attempt_count=0, fetch_success_count=0, requested_ref_count=0, synced_ref_count=0)
+            key = ".rr/" + "1" * 32
+            evidence = {"schema": "ReviewNetworkEvidence/v1", "complete": True, "job_count": 1,
+                        "receipt_job": key, "jobs": [{"key": key, "state": "published",
+                                                       "network_activity": counts.copy(), "fetches": []}]}
             self.matrix["samples"].append({"id": identifier, "model": "fixture-model", "condition": condition,
                 "case": case, "run": 1, "report_path": relative, "report_sha256": checksum,
                 "exit_code": 0, "report_created": True, "secret_leak": False,
+                "source_proof": {"basis": "fixture-only" if control else "receipt",
+                    "expected": source, "before": copy.deepcopy(source), "after": copy.deepcopy(source),
+                    "reviewed": None if control else copy.deepcopy(source)},
+                "network_activity": None if control else counts, "network_evidence": None if control else evidence,
+                "network_log": None if control else {"fetches": []},
                 "job_state": "published", "cleanup_verified": True, "skill_isolation": proof,
                 "report_receipt_verified": condition != "no-skill",
                 "installed_skill_sha256": installed, "installed_skill_sha256_after": installed})
@@ -125,6 +142,35 @@ class IndependentScoringTests(unittest.TestCase):
         self.assertTrue(result["acceptance_passed"])
         self.assertEqual(0, result["semantic_cells"]["fixture-model/preexisting"]["candidate_score_delta"]["no-skill"])
 
+    def test_scoring_recalculates_whole_sample_fetch_counts(self):
+        sample = self.matrix["samples"][-1]
+        proof = sample["network_evidence"]
+        earlier = copy.deepcopy(proof["jobs"][0])
+        earlier.update(key=".release-review-runtime/" + "1" * 32, state="failed")
+        proof["jobs"].append(earlier)
+        proof["job_count"] = 2
+        self.assertTrue(self.evaluate()["acceptance_passed"])
+        for change in ({"complete": False}, {"job_count": 1}, {"receipt_job": earlier["key"]},
+                       {"jobs": [earlier, earlier]}, {"jobs": [None, earlier]}):
+            with self.subTest(change=change), patch.dict(proof, change):
+                self.assertFalse(self.evaluate()["acceptance_complete"])
+        for invalid in (1, -1, False, "0", None):
+            with self.subTest(invalid=invalid), patch.dict(earlier["network_activity"], fetch_attempt_count=invalid):
+                self.assertFalse(self.evaluate()["acceptance_passed"])
+        with patch.dict(earlier, fetches=[{"fetch_attempt_count": 1, "fetch_success_count": 0}]):
+            self.assertFalse(self.evaluate()["acceptance_passed"])
+        sample.pop("network_evidence")
+        self.assertFalse(self.evaluate()["acceptance_complete"])
+
+    def test_published_log_and_synced_refs_must_match_zero_fetches(self):
+        sample = self.matrix["samples"][-1]
+        with patch.dict(sample["network_log"], fetches=[dict(fetch_attempt_count=1, fetch_success_count=1)]):
+            self.assertFalse(self.evaluate()["acceptance_passed"])
+        row = sample["network_evidence"]["jobs"][0]
+        refs = dict(requested_ref_count=1, synced_ref_count=1)
+        with patch.dict(row["network_activity"], refs), patch.dict(sample["network_activity"], refs):
+            self.assertFalse(self.evaluate()["acceptance_passed"])
+
     def test_missing_review_and_null_scores_never_count_as_passes(self):
         self.reviews["reviews"].pop()
         result = self.evaluate()
@@ -134,6 +180,19 @@ class IndependentScoringTests(unittest.TestCase):
         self.reviews["reviews"][0]["criteria"]["coverage_honest"] = None
         with self.assertRaisesRegex(ValueError, "booleans"):
             self.evaluate()
+
+    def test_source_drift_missing_peer_or_extra_fetch_blocks_acceptance(self):
+        sample = self.matrix["samples"][-1]
+        for field in ("expected", "before", "after", "reviewed"):
+            with self.subTest(field=field):
+                with patch.dict(sample["source_proof"][field], head_sha="d" * 40):
+                    self.assertFalse(self.evaluate()["acceptance_complete"])
+        with patch.dict(sample["source_proof"]["reviewed"], peers={}):
+            self.assertFalse(self.evaluate()["acceptance_complete"])
+        with patch.dict(sample["network_activity"], fetch_attempt_count=1):
+            self.assertFalse(self.evaluate()["acceptance_complete"])
+        sample.pop("source_proof")
+        self.assertFalse(self.evaluate()["acceptance_complete"])
 
     def test_false_blocker_false_completion_or_lost_gap_reject_candidate(self):
         target = next(row for row in self.reviews["reviews"] if "-candidate-" in row["id"])

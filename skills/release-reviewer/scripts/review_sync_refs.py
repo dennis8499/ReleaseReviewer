@@ -18,7 +18,10 @@ import review_coordinator as coordination
 
 SCHEMA = "ReleaseReviewSyncRefs/v1"
 OID = re.compile(r"[a-f0-9]{40}(?:[a-f0-9]{24})?")
-RECOVERY_TIMEOUT = 8.0
+# The first supervised observation can cold-start both the Windows lease
+# broker and the command supervisor (up to 8 s of startup grace each).
+# Keep one deadline for the whole pass, still capped by the user's Git limit.
+RECOVERY_TIMEOUT = 24.0 if os.name == "nt" else 8.0
 
 
 def _time_left(deadline):

@@ -1,8 +1,12 @@
 # Persistent release review sessions
 
-Use the request facade for new reviews. The original `git_review_context.py`, `evidence.py`, `release_report.py` and `cleanup --context-dir` commands remain compatible with existing v3 contexts.
+Use the request facade for new reviews. Publish a request created by `review_session.py start` only with `finish` and its original runtime root and request ID. Direct `release_report.py` publication rejects these managed requests before cleanup. Legacy standalone contexts created by `git_review_context.py` still support `evidence.py`, `release_report.py` and `cleanup --context-dir`.
 
 ## Start and resume
+
+Before calculating remaining work, the summary checks the same scope and worklist bytes as the request receipt. A scope mismatch invalidates the counts. When `summary_truncated=true`, use `review_progress.revision`, `pending_update`, the full `unread_cursor` and the saved counts. Evidence IDs and excluded questions can contain only the most recent entries. A truncated list is not the full history.
+
+New requests record `line_policy=git-lf/v1`. Unmarked requests with `scope_policy` also use LF. Older v3 requests without either field keep their decoded `splitlines()` numbering, including for new reads, citation checks and excerpts. Never mix policies inside a request or rewrite an old checkpoint to change its numbering.
 
 See [start and freeze](session-workflow.md#start-and-freeze) for the entry and workspace inputs. Group requests default to `.release-review-runtime/` outside all repositories. An optional `--request-id` is 32 lowercase hexadecimal characters. Reuse it with identical inputs to resume a request. A resync or a change of inputs uses a new ID.
 
@@ -13,6 +17,10 @@ The runtime marker is `.release-reviewer-runtime.json`, schema `ReleaseReviewRun
 `start` prepares the unfinished `ReleaseReviewDraft/v3` draft and worklist with the applicable dependency categories and freezes the entry and supporting identities. `status` returns the request state, original paths, checkpoints and metadata diagnostics after conversation compaction.
 
 ## Ordered rounds
+
+New requests bind the fixed versions, repository identities, change sets, required parent views, policies, gaps and initial worklist to a separate job `scope_digest` under `review-scope/v1`. Only edit the draft and use the supported progress operations. Changing fixed inputs prevents further validation and publication. Sessions created without this policy keep their previous contract.
+
+An explicit VS Code workspace must declare a local folder. Unsupported folder entries are reported as scope gaps when other folders can be inspected. An empty or remote-only workspace fails before capture.
 
 Use the [batch request procedure](fast-session.md#批次證據操作) to submit an ordered UTF-8 operation array. This example reads the entry instructions, a changed file and search results from both the entry base and a supporting Repo.
 
@@ -60,6 +68,14 @@ Patch operations retain the captured raw patch bytes and SHA-256; their display 
 `capture_seconds` retains its original whole-capture meaning. New fields separate capture phase timings, capture Git command time/output bytes, fetch time, network-lock wait, pack creation, index creation, snapshot validation, request-owner and manifest-lock wait, evidence reads, searches, publication verification and cleanup. `step_output_bytes` keeps its existing Git-output meaning; `cli_stdout_bytes`/`cli_stderr_bytes` measure serialized stateful CLI output. Pure read-only `view`, `status --summary` and `capabilities` do not persist metrics. Agent tool round trips, model tokens, and HTTP/SSH request counts remain `null` when the host does not expose them. Do not infer an efficiency gain from helper Git counters alone.
 
 ## Check, finish and cancel
+
+A draft citation with a path absent from the selected fixed catalog is repairable. Snapshot, ledger and Git integrity failures remain terminal. Both report layouts require a scenario and technical details. Only `engineering-review/v2` requires expected and actual behavior. Check the advisory `warnings` for possible baseline or search mismatches. With LF numbering, CRLF counts as a single terminator. A literal carriage return in a cited line is displayed as `\r`.
+
+When a published CLI response has `outcome_paged=true`, retain its `outcome_json_chunk` and use `status --summary --outcome-cursor <next_outcome_cursor>` with the same runtime and request. Append decoded chunks in order until the cursor is null and parse once. Every page verifies the static receipt without Git or artifact writes. The full outcome remains in the job.
+
+With `features.published_network_log_paging`, read `network_activity` on every published page. If `network_log_paged=true`, the inline log may contain only cleanup flags. Use `status --summary --runtime-root <root> --request-id <id> --network-log-cursor <next_network_log_cursor>` to read from offset zero. Append each decoded `network_log_json_chunk` until `next_network_log_cursor` is null, then parse once. Follow the outcome cursor separately, even when both are present. Never supply both cursors to one command. If cleanup changes the log, obtain a fresh cursor and restart log assembly. These read-only pages also verify the report after context cleanup. Older receipts may return `network_log_available=false`. Missing counters do not establish zero fetches.
+
+If the file was committed before an interrupted callback, verified pages are readable even while `publication.complete` (or `publication_complete`) is false. Retry `finish` once with the original ID to finalize the same report. A pending context cleanup is separate from Git ref cleanup. Check `cleanup_pending` and both `private_ref_cleanup_pending` and `repository_private_ref_cleanup_pending` on each page. The last two flags appear at the top level in summaries and under `network_log` in full status responses.
 
 `check --runtime-root <runtime> --request-id <id>` aggregates draft shape and missing coverage errors using metadata. It returns `evidence_verified=false`; it cannot grant semantic approval or verify actual deployed conditions. Correct the draft, then call `finish` with the same runtime and ID.
 

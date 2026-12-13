@@ -28,6 +28,8 @@
 
 保留固定程式或部署定義中可公開的 host／IP、port、protocol、FTP 模式及目錄，使 Checklist 能連回目標。環境注入的未知實值以邏輯鍵指稱，待環境確認。省略密碼、token、私鑰與完整連線字串。
 
+將階層式設定鍵填入 `config_changes` 的 `kind=config-key` 與 `name`，例如 `Authorization:Policies:Checkout`。同一鍵名會出現在依賴、Checklist 和相關缺口。名稱只填鍵，不附設定值或認證標頭。無法區分鍵名與憑證的內容仍會遮罩。
+
 ## 草稿欄位
 
 每項新增定義或依賴填 `id`、`kind`、`name`、`introduction`、`description`、`baseline_reason`、`baseline_searches`、`recommendation`、`evidence`、`diff_roots`、`diff_reason`。引用入口最終版本的註冊、定義或使用，並保存入口 base 全庫搜尋 ID。逐筆對帳同一紀錄的 Repo、source、ref、query 和命中數。需要在正文引用時用該筆 ID，搜尋條件與命中內容留在 owned 紀錄。

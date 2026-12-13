@@ -14,7 +14,7 @@ def is_link(path: Path) -> bool:
 
 def discover(workspace: Path, workspace_file: Path | None) -> tuple[list[Path], list[str]]:
     repositories, gaps = set(), []
-    for root in git.workspace_roots(workspace, workspace_file):
+    for root in git.workspace_roots(workspace, workspace_file, gaps=gaps):
         if not root.is_dir():
             gaps.append(f"工作區根目錄不存在：{root}")
             continue

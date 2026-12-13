@@ -16,6 +16,18 @@ def canonical_bytes(path: Path) -> bytes:
     return raw.replace(b"\r\n", b"\n") if path.name == "VERSION" or path.suffix.lower() in TEXT_SUFFIXES else raw
 
 
+def validate_links(skill, files):
+    """Every relative Markdown reference must resolve inside the shipped payload."""
+    included = {path.resolve() for path in files}
+    for document in files:
+        if document.suffix.lower() != ".md":
+            continue
+        content = document.read_text(encoding="utf-8-sig")
+        for target in re.findall(r"\]\(([^)\s#]+\.md)(?:#[^)]*)?\)", content, flags=re.I):
+            if "://" not in target and (document.parent / target).resolve() not in included:
+                raise ValueError(f"套件文件連結失效 {document.relative_to(skill)} → {target}")
+
+
 def build_release(skill: Path, destination: Path) -> Path:
     version = (skill / "VERSION").read_text(encoding="utf-8").strip()
     if not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", version):
@@ -25,7 +37,9 @@ def build_release(skill: Path, destination: Path) -> Path:
                 "scripts/evidence.py", "scripts/release_report.py", "scripts/review_session.py",
                 "scripts/review_flow.py", "scripts/review_coordinator.py", "scripts/review_readonly.py", "scripts/review_sync_refs.py",
                 "references/session-workflow.md",
-                "references/session-details.md",
+                "references/session-details.md", "references/runtime-controls.md",
+                "references/fast-session.md", "references/report-style.md",
+                "references/review-examples.md", "scripts/review_paging.py", "scripts/review_redaction.py",
                 "scripts/group_context.py", "scripts/chain_review.py", "scripts/resource_rules.py",
                 "scripts/review_worklist.py", "references/evidence-workflow.md",
                 "scripts/frozen_evidence.py",
@@ -46,6 +60,7 @@ def build_release(skill: Path, destination: Path) -> Path:
         if path.suffix == ".py":
             ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         files.append(path)
+    validate_links(skill, files)
     destination.mkdir(parents=True, exist_ok=True)
     archive = destination / f"release-reviewer-{version}.zip"
     with ZipFile(archive, "w", compression=ZIP_DEFLATED) as stream:

@@ -1,6 +1,8 @@
 import copy
 
 from support import *
+import review_flow as flow
+import rollout_review
 
 
 class GroupTests(RepoTest):
@@ -91,6 +93,40 @@ class GroupTests(RepoTest):
         self.assertEqual(10, namespaces["consumer"]["consume"](namespaces["relay"]["forward"](base["emit"]())))
         with self.assertRaises(KeyError):
             namespaces["consumer"]["consume"](namespaces["relay"]["forward"](final["emit"]()))
+
+    def test_reviewed_edges_cannot_bridge_two_versions_of_the_same_peer(self):
+        self.hints["repositories"][0]["rollout"] = {"current": "main", "planned": "feature/local"}
+        started = flow.start(flow.parser().parse_args([
+            "start", "--runtime-root", str(self.root / "runtime"), "--workspace", str(self.root),
+            "--project", str(self.repo), "--base", "main", "--head", "feature",
+            "--workspace-context-json", json.dumps(self.hints)]))
+        ctx, root, key = Path(started["context_dir"]), Path(started["runtime_root"]), started["request_id"]
+        self.contexts.append(ctx)
+        manifest = evidence.load_manifest(ctx, full=False)
+        draft, refs = self.group_draft(ctx, manifest)
+        draft["rollout_checks"] = []
+        for pair in rollout_review.required(manifest):
+            left = citation(manifest, pair["entry_source"], "src/contract.py", 1, 2)
+            right = dict(refs["relay"], source=pair["peer_source"], ref=pair["peer_ref"])
+            draft["rollout_checks"].append({"id": pair["id"], "status": "compatible",
+                "reason": "Relay forwards either payload.", "evidence": [left, right]})
+        current = dict(refs["relay"], source="supporting-current",
+                       ref=git(self.peers["relay"], "rev-parse", "main"))
+        second = draft["functional_chain"][1]
+        second["evidence"][0] = current
+        save_draft(ctx, draft)
+        check = flow.check(root, key)
+        self.assertIn("/functional_chain/1/evidence", [e["pointer"] for e in check["errors"]])
+        self.assertIn("chain_disconnected", [e["code"] for e in check["errors"]])
+        self.assertEqual(0, check["git_commands"])
+        failed, code = flow.finish(root, key)
+        self.assertEqual((3, True), (code, failed["context_retained"]))
+        second["evidence"].append(refs["relay"])
+        save_draft(ctx, draft)
+        self.assertTrue(flow.check(root, key)["precheck_passed"])
+        published, code = flow.finish(root, key)
+        self.assertEqual(0, code, published)
+        self.assertTrue(published["review_complete"])
 
     def test_current_head_is_pinned_without_fetch_or_checkout(self):
         before = {name: (git(p, "status", "--porcelain"), git(p, "rev-parse", "HEAD")) for name, p in self.peers.items()}

@@ -12,10 +12,14 @@ $release-reviewer Repo=OrderService 基礎分支=origin/main 比較分支=origin
 ~~~
 
 - **單庫** 開啟入口 Repo。審查範圍限此 Git 根目錄。
-- **Group／多根工作區** 開啟含相關 Repo 的 Group 或已儲存的 `.code-workspace`。指定一個入口 Repo 比對分支，其他 Repo 以當時已提交的 HEAD 佐證契約與功能鏈。名稱重複時用入口 Repo 的完整路徑。
+- **Group／多根工作區** 開啟含相關 Repo 的 Group 或已儲存的 `.code-workspace`。指定一個入口 Repo 比對分支，其他 Repo 預設以當時已提交的 HEAD 佐證契約與功能鏈，也可指定目前與預計上版的版本。名稱重複時用入口 Repo 的完整路徑。
 - 短分支名使用本機已提交版本，明確遠端分支會精確同步。以固定快照完成審查或續跑。[Session 操作](skills/release-reviewer/references/session-workflow.md)
 
 報告列明已確認阻擋、靜態缺口及人工核對事項。完成 Checklist 須填核對人、日期與實際證據，標記不適用須附理由。清單以外的正文由發布收據保護。
+
+有待讀證據時，已列明缺口的「檢查未完成」報告仍可發布。要宣告完整，須先處理所有待讀證據。中斷的更新須先用原更新檔續傳。
+
+[進度與進階選項](skills/release-reviewer/references/review-extensions.md)說明部署候選、同部署目標的共用核對、跨庫上版順序及前次問題追蹤。首次 Git 掃描過慢時可試用 `start --no-fsmonitor`。
 
 ## 驗證
 

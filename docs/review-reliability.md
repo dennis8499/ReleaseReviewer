@@ -4,6 +4,8 @@
 
 在 Windows 執行回歸前，為每個測試程序分別建立位於 Git 儲存庫外的短暫存目錄，並僅在該程序設定 `TEMP`、`TMP`、`TMPDIR`。長路徑測試會以 UTF-16 單位核對 240、264、320 三種路徑。若初始目錄太長，改用更短的測試根目錄後重跑，保留原長度斷言。
 
+若分模組並行測試，請將 `test_fetch_activity.py` 及 `test_network_lease.py` 留到其他模組結束後再逐一執行。這兩個模組會實際測量共用 Git 作業名額與中止後的回收行為。
+
 受管工作以相同的 runtime root 和 request ID 執行 `finish`。報告已寫入但工作尚未完成時，先用 `status --summary` 核對收據，再重試 `finish`。同一份靜態報告只應產生一次。
 
 用 README 的回歸與打包命令驗證 Session 與安裝包。測試涵蓋 base／最終版本、單庫與 Group 範圍、部署提醒、續跑及報告完整性。[回歸命令](../README.md#驗證)
@@ -68,7 +70,21 @@ $holdoutCases = @('--case', 'holdout-expiry', '--case', 'holdout-expiry-safe')
 python -X utf8 -B scripts/benchmark_session.py --baseline-skill-dir "<基準 skill>" --candidate-skill-dir skills/release-reviewer --scenario repository --scenario group --scenario no-change --scenario paging --runs 5 --output "<結果>/session-benchmark.json"
 ~~~
 
-所有樣本須執行成功且證據摘要相同。前三個情境的總時間中位數上限為基準的 105%。分頁情境上限為基準的 85%，同時要求 view 呼叫次數不超過 70%，helper 呼叫總數不增加。
+計時前，每個 helper 優先讀取 `release-capabilities.json`，缺少宣告檔時執行一次 capabilities。讀取失敗或格式不符就停止。前三個情境在雙方皆支援 `managed_paging` 時都使用 `auto` 並讀完、確認各頁，否則雙方都沿用舊模式。分頁情境固定比較逐筆 view 和候選版的自動批次分頁。
+
+所有樣本須執行成功、證據摘要相同且工作量核對通過。檢查每輪讀取、搜尋、分頁和確認結果，以及前三個情境雙方的呼叫次數。前三個情境的總時間中位數上限為基準的 105%。分頁情境上限為基準的 85%，同時要求 view 呼叫次數不超過 70%，helper 呼叫總數不增加。
+
+執行 `python -X utf8 -B scripts/benchmark_candidates.py --runs 7` 測量單行路由清單的掃描時間。依序測量 500、1000、2000、4000 筆無 HTTP 方法的資料，交替正向與反向。兩組四倍資料量的耗時中位數都須在原本的六倍以內，且無誤報。
+
+另可執行 `python -X utf8 -B scripts/benchmark_fsmonitor.py --runs 5`。交替測量新建測試庫第一次與第二次工作樹指紋檢查，並驗證預設與停用 FSMonitor 時指紋一致。保留 Git 本機設定與作業系統磁碟快取。此數據只代表指紋檢查，不代表整體審查時間。
+
+### 搜尋紀錄記憶體
+
+使用修正前會回傳完整搜尋紀錄的候選套件作為比較基準。以下命令會以獨立程序各重播六次搜尋，每次一萬筆命中。Git 回應由固定資料模擬，實際執行紀錄寫入、讀取、摘要核對與重播。以 `tracemalloc` 量測每輪驗證後、重播快取與回傳索引都仍在使用時保留的 Python 記憶體。候選版須減少至少 35%，且索引不再保留完整命中清單。
+
+~~~powershell
+python -X utf8 -B scripts/benchmark_search_memory.py --baseline-skill-dir "<修正前 skill>" --candidate-skill-dir skills/release-reviewer
+~~~
 
 ### 發布檢查
 

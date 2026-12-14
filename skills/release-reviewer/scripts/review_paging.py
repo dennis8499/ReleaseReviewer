@@ -197,6 +197,18 @@ def enqueue(state, pages):
             known.add(page["id"])
 
 
+def resume_update(context, identifier, current, staged):
+    """Old sessions could enqueue more reads between staging and retrying an update."""
+    if not staged or current == staged or not current:
+        return staged or current
+    newer = load(context, identifier, current)
+    saved = load(context, identifier, staged)
+    merged = load(context, identifier, None)
+    merged["acknowledged"] = list(dict.fromkeys(saved["acknowledged"] + newer["acknowledged"]))
+    enqueue(merged, saved["pending"] + newer["pending"])
+    return review_runtime.store_view(context, merged)
+
+
 def seed(context, state, outcome):
     pages = []
     for row in outcome["operations"]:

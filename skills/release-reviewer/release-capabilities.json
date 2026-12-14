@@ -26,6 +26,12 @@
     "launch_preflight": true,
     "read_only_inspection": true,
     "managed_paging": true,
-    "private_ref_cleanup_retry": true
+    "private_ref_cleanup_retry": true,
+    "evidence_completion_guard": true,
+    "fsmonitor_control": true,
+    "deployment_check_groups": true,
+    "release_candidates": true,
+    "rollout_review": true,
+    "review_history": true
   }
 }

@@ -45,7 +45,7 @@ def expand_response(value, context):
     return value
 
 
-def read_paging_fixture(invoke, context, common, response, round_number, revision):
+def read_paging_fixture(invoke, context, common, response, round_number, revision, workload):
     """Read the synthetic file bodies through the CLI and verify transport coverage."""
     expected = {digest(row["result"]["lines"]) for row in response["operations"] if "lines" in row["result"]}
     paging = response.get("paging")
@@ -87,7 +87,11 @@ def read_paging_fixture(invoke, context, common, response, round_number, revisio
                                            "paging_acknowledgements": confirmations}), encoding="utf-8")
             saved = invoke(f"confirm-{revision}", ["step", *common, "--updates-file", updates,
                            "--response-format", "auto"], context)
-            revision = saved["draft_update"]["revision"]
+            if (saved["draft_update"]["revision"] != revision + 1 or
+                    saved["paging"]["acknowledged_count"] != paging["acknowledged_count"] + len(confirmations)):
+                raise ValueError("Paging checkpoint did not confirm all viewed pages.")
+            revision += 1
+            workload["acknowledged"] += len(confirmations)
             paging = saved["paging"]
         for chunks in parts.values():
             lines = []
@@ -106,6 +110,7 @@ def worker(skill, scenario, auto):
     result = {"success": False, "scenario": scenario, "stages": {}, "model_tokens": None,
               "agent_seconds": None, "http_requests": None, "ssh_requests": None,
               "expected_review_complete": True, "cleanup_error": None}
+    workload = result["workload"] = dict(auto=auto, reads=0, searches=0, managed_rounds=0, acknowledged=0)
     peer_search_id = None
     try:
         repo = support.fixture(base)
@@ -193,8 +198,16 @@ def worker(skill, scenario, auto):
             result["stages"]["step-" + str(round_number)]["search_activity"] = response.get("search_activity")
             if not response["complete"]:
                 raise ValueError("step did not complete")
-            if scenario == "paging":
-                paging_revision = read_paging_fixture(invoke, context, common, response, round_number, paging_revision)
+            if [r["id"] for r in response["operations"]] != [r["id"] for r in operations]:
+                raise ValueError("Fixture operations were skipped or reordered.")
+            workload["reads"] += sum("lines" in r["result"] for r in response["operations"])
+            workload["searches"] += sum("search_id" in r["result"] for r in response["operations"])
+            managed = bool(response.get("paging", {}).get("pending_count"))
+            if managed:
+                workload["managed_rounds"] += 1
+            if managed or scenario == "paging":
+                paging_revision = read_paging_fixture(invoke, context, common, response, round_number,
+                                                      paging_revision, workload)
             if scenario == "group" and round_number == 1:
                 peer_row = next((row for row in response["operations"] if row["id"] == "peer-search"), None)
                 peer_search_id = (peer_row or {}).get("result", {}).get("search_id")
@@ -214,7 +227,12 @@ def worker(skill, scenario, auto):
             }]
         (context / "review-result-draft.json").write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
         check = invoke("check", ["check", *common], context)
+        if any(check.get("unread_evidence", {}).values()):
+            raise ValueError("Synthetic review ended with unread evidence.")
         finish = invoke("finish", ["finish", *common], context)
+        workload.update(view_calls=sum(name.startswith("view-") for name in result["stages"]),
+                        confirmation_calls=sum(name.startswith("confirm-") for name in result["stages"]),
+                        helper_calls=len(result["stages"]))
         outcome = finish.get("review_outcome") if isinstance(finish.get("review_outcome"), dict) else {}
         blocker_count = finish.get("blocker_count", outcome.get("blocker_count"))
         pending_count = finish.get("pending_count", outcome.get("pending_count"))
@@ -244,6 +262,61 @@ def worker(skill, scenario, auto):
             result["success"] = False
             result["cleanup_error"] = f"{type(exc).__name__}: {exc}"
     return result
+
+
+def _capabilities(skill):
+    declaration = skill / "release-capabilities.json"
+    method = "manifest" if declaration.is_file() else "cli"
+    try:
+        if method == "manifest":
+            data = json.loads(declaration.read_text(encoding="utf-8"))
+        else:
+            probe = subprocess.run([sys.executable, "-X", "utf8", "-B", str(skill / "scripts/review_session.py"),
+                                    "capabilities", "--workspace", str(ROOT)], env=support.command_env(),
+                                   capture_output=True, encoding="utf-8", timeout=30)
+            if probe.returncode:
+                raise ValueError(f"capabilities exited {probe.returncode}")
+            data = json.loads(probe.stdout)
+        if (data["schema"] != "ReviewCapabilities/v1" or data["tool"] != "release-reviewer"
+                or type(data["features"]["managed_paging"]) is not bool):
+            raise ValueError("invalid managed paging declaration")
+    except (OSError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"Cannot verify capabilities of {skill} via {method}: {exc}") from exc
+    return {"method": method, "managed_paging": data["features"]["managed_paging"]}
+
+
+def probe_helpers(baseline, candidate):
+    baseline, candidate = Path(baseline).resolve(), Path(candidate).resolve()
+    first = _capabilities(baseline)
+    return {"baseline": first, "candidate": first if baseline == candidate else _capabilities(candidate)}
+
+
+def use_auto(skill, scenario, variant, capabilities=None):
+    caps = capabilities or probe_helpers(skill, skill)
+    if scenario != "paging":
+        return all(item["managed_paging"] for item in caps.values())
+    if not caps["candidate"]["managed_paging"]:
+        raise ValueError("The paging scenario requires a candidate with managed paging.")
+    return variant == "candidate"
+
+
+def workload_equivalent(scenario, samples):
+    """Evidence hashes alone cannot prove that the pages were read and confirmed."""
+    if {sample["variant"] for sample in samples} != {"baseline", "candidate"}:
+        return False
+    for sample in samples:
+        work = sample["workload"]
+        if work["reads"] != 48 or work["searches"] != (3 if scenario == "group" else 2):
+            return False
+        if scenario == "paging" and sample["variant"] == "baseline":
+            if (work["auto"] or work["view_calls"] != 48 or work["confirmation_calls"]
+                    or work["acknowledged"] or work["managed_rounds"]):
+                return False
+        elif scenario == "paging" or (scenario == "group" and work["auto"]):
+            if (not work["auto"] or work["managed_rounds"] != 2 or work["view_calls"] < 2
+                    or work["confirmation_calls"] < 2 or work["acknowledged"] < 2):
+                return False
+    return scenario == "paging" or all(s["workload"] == samples[0]["workload"] for s in samples)
 
 
 def helper_target_ratio(scenario):
@@ -286,22 +359,27 @@ def main():
     if not args.baseline_skill_dir or args.runs < 1:
         parser.error("--baseline-skill-dir and positive --runs are required")
     candidate_skill = args.candidate_skill_dir or ROOT / "skills/release-reviewer"
+    scenarios = args.scenario or ("repository", "group", "no-change")
     try:
         args.output = validate_output_path(args.output, (args.baseline_skill_dir, candidate_skill))
+        capabilities = probe_helpers(args.baseline_skill_dir, candidate_skill)
+        modes = {(scenario, variant): use_auto(skill, scenario, variant, capabilities)
+                 for scenario in scenarios
+                 for variant, skill in (("baseline", args.baseline_skill_dir), ("candidate", candidate_skill))}
     except ValueError as exc:
         parser.error(str(exc))
     environment = {"platform": platform.platform(), "python": sys.version,
+                   "capabilities": capabilities,
                    "baseline_payload_sha256": payload_digest(args.baseline_skill_dir),
                    "candidate_payload_sha256": payload_digest(candidate_skill)}
     samples = []
-    scenarios = args.scenario or ("repository", "group", "no-change")
     for scenario in scenarios:
         for number in range(args.runs):
             order = ("baseline", "candidate") if number % 2 == 0 else ("candidate", "baseline")
             for variant in order:
                 skill = args.baseline_skill_dir if variant == "baseline" else candidate_skill
                 proc = subprocess.run([sys.executable, "-X", "utf8", "-B", __file__, "--worker", "--skill", str(skill),
-                                       "--scenario", scenario, *(["--auto"] if variant == "candidate" else [])],
+                                       "--scenario", scenario, *(["--auto"] if modes[scenario, variant] else [])],
                                       capture_output=True, encoding="utf-8", errors="replace")
                 try:
                     sample = json.loads(proc.stdout)
@@ -320,10 +398,11 @@ def main():
         items = [item for item in samples if item["scenario"] == scenario]
         valid = len(items) == args.runs * 2 and all(item["success"] for item in items)
         equivalent = valid and len({item["evidence_digest"] for item in items}) == 1
+        same_work = valid and workload_equivalent(scenario, items)
         target_ratio = helper_target_ratio(scenario)
         report = {"success": False, "all_samples_succeeded": valid, "evidence_equivalent": equivalent,
-                  "helper_target_ratio": target_ratio}
-        if equivalent:
+                  "workload_equivalent": same_work, "helper_target_ratio": target_ratio}
+        if equivalent and same_work:
             for variant in ("baseline", "candidate"):
                 runs = [item for item in items if item["variant"] == variant]
                 report[variant] = {"total_seconds": statistics.median(item["total_seconds"] for item in runs),
@@ -345,7 +424,7 @@ def main():
                 before, after = report["baseline"], report["candidate"]
                 report["view_ratio"] = after["view_calls"] / before["view_calls"]
                 report["target_met"] &= report["view_ratio"] <= 0.70 and after["helper_calls"] <= before["helper_calls"]
-            report["success"] = bool(valid and equivalent and report["target_met"])
+            report["success"] = bool(report["target_met"])
         report["pair_count"] = args.runs
         summary[scenario] = report
     unchanged = (environment["baseline_payload_sha256"] == payload_digest(args.baseline_skill_dir)
@@ -357,7 +436,8 @@ def main():
     value = {"schema": "ReleaseReviewSessionBenchmark/v1", "complete": True,
              "scope": "Synthetic helper CLI only; not an agent or semantic-quality measurement.",
              "method": ("Alternating independent processes; start, two 24-read steps with searches, check and finish. "
-                        "Paging compares one view per source with managed batches and includes checkpoint calls. "
+                         "Both capable helpers drain managed pages for non-paging scenarios. "
+                         "Paging compares one view per source with managed batches and includes checkpoint calls. "
                         "All samples retained."),
              "environment": environment,
              "summary": summary, "samples": samples}

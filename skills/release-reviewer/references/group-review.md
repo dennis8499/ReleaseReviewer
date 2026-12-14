@@ -1,12 +1,14 @@
 # Group 功能鏈審查
 
-比對入口 Repo 的 base/head。候選來自 Group 的直屬 Git 根，或 VS Code 宣告的 workspace roots。以每個候選擷取時已提交的 HEAD 建立固定證據，包含有效 detached HEAD。Supporting 取本機版本。缺少必要 Repo、HEAD 或物件時保留缺口。
+比對入口 Repo 的 base/head。候選來自 Group 的直屬 Git 根，或 VS Code 宣告的 workspace roots。預設以每個候選擷取時已提交的 HEAD 建立固定證據，包含有效 detached HEAD。Supporting 取本機版本。缺少必要 Repo、HEAD 或物件時保留缺口。
 
 由入口 base 與最終預覽的差異找出 API 呼叫／回應、事件 Topic／payload、共用契約及資料對應。依各候選的固定程式、別名或註冊處定向搜尋，再沿證實相關的 Repo 追查直接與間接上下游。核對處理結果、錯誤／重送路徑、授權與新舊相容性。刪除或改名時也查原消費端，循環用已訪問的 Repo／契約／路徑集合收斂。
 
 確認[祖先分支無新增內容](review-rules.md#祖先分支無新增內容)的完整條件後，才可免追查。
 
 Wiki／文件供導覽，證據取固定程式或部署來源。比對實際契約與替代名稱後，記錄 Repo 無關的依據。必要版本或對應缺失時依[缺口邊界](review-rules.md#靜態缺口與環境核對)填 `chain_gaps`。
+
+請依[聯合上版與回滾](review-extensions.md)指定關聯 Repo 的現行與預計版本，並核對所有可達組合。未宣告聯合上版時沿用原本的 HEAD 審查。
 
 ## 草稿欄位
 
@@ -30,6 +32,6 @@ functional_chain 每筆表示實際功能關係，編號 F-001 起，kind 為 ap
 {"id":"F-001","from_repo":"entry","to_repo":"repo-001","kind":"event","status":"reviewed","description":"入口發布 invoice.created，既有消費端讀取 amount。","diff_roots":["DIFF-001"],"diff_reason":"本次 producer 的事件欄位變更影響既有 consumer。","evidence":[{"repo":"entry","source":"merge-preview","ref":"預覽 tree SHA","path":"src/producer.cs","line_start":10,"line_end":15},{"repo":"repo-001","source":"supporting","ref":"固定 SHA","path":"src/consumer.cs","line_start":10,"line_end":20}]}
 ~~~
 
-reviewed 的每條關係須附兩端固定證據；涉及入口時要有最終版本。related Repo 必須能經關係連回入口；循環可存在，但不能產生斷開且宣稱已查完的子圖。未完成關係用 not-reviewed 加 reason，其他無法定位的缺口寫 chain_gaps。語意上仍需交代功能的起點、處理與結果，結構驗證不證明沒有漏掉關係。
+每條 reviewed 關係都須附兩端的固定證據。入口引用最終版本，關聯 Repo 各自引用 `supporting` 的計畫版本 SHA。`supporting-current` 可補充現況，也可用於分批部署核對。若缺少任一端的指定版本，這條關係無法證明連通。每個 related Repo 都須能沿已核對的關係連回入口，循環也一樣。未完成關係用 not-reviewed 加 reason，其他無法定位的缺口寫 chain_gaps。語意上仍需交代功能的起點、處理與結果，結構驗證不證明沒有漏掉關係。
 
 新增資源的 baseline 仍是入口 base_sha 整個 Repo。其他服務曾使用相同資源不代表入口服務已有網路、帳號或操作權限；按實際服務身分核對，不能在 Group 內全域去重而遺漏權限。

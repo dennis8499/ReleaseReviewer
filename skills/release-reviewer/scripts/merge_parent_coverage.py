@@ -28,7 +28,8 @@ def validate(views, rows, citations, *, final_ref, parent_repo, require):
     expected = {view["id"]: view for view in views}
     seen, complete = set(), True
     for row in rows:
-        require(isinstance(row, dict) and row.get("id") in expected and row["id"] not in seen,
+        require(isinstance(row, dict) and isinstance(row.get("id"), str)
+                and row["id"] in expected and row["id"] not in seen,
                 "merge_parent_review has extra/duplicate IDs")
         seen.add(row["id"])
         view = expected[row["id"]]

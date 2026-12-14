@@ -140,6 +140,7 @@ class ReleaseInventoryTests(RepoTest):
         job.pop("scope_digest", None)
         flow.coordination.atomic(job_file, job)
         draft = draft_for(manifest)
+        draft["report_layout"] = "engineering-review/v2"
         self.assertNotIn("api_changes", draft)
         self.assertEqual(7, len(draft["dependency_coverage"]))
         save_draft(context, draft)
@@ -147,6 +148,8 @@ class ReleaseInventoryTests(RepoTest):
         published, code = flow.finish(root, identifier)
         self.assertEqual(0, code, published)
         self.assertTrue(published["review_complete"])
+        self.assertIn("新增 API／設定檔／資料表 | 未評估 / 0 / 0",
+                      Path(published["report_path"]).read_text(encoding="utf-8"))
         self.assertNotIn("新 API", Path(published["report_path"]).read_text(encoding="utf-8"))
 
     def test_duplicate_api_identity_is_rejected(self):

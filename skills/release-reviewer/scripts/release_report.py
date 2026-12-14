@@ -21,6 +21,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import evidence as ev
 import chain_review
 import resource_rules
+import release_candidates
+import rollout_review
+import review_history
 import review_session
 import review_worklist
 import merge_parent_coverage
@@ -29,13 +32,7 @@ from review_worklist import expected_coverage, risk_prose
 from review_redaction import configuration_key, multiline_bearer_lines, redact
 
 PRIORITIES = ("P0", "P1")
-CONFIG_KINDS = {"config-key", "environment-variable", "config-file"}
-CONFIG_STATUSES = {"defined": "已有定義", "missing-definition": "未找到定義",
-                   "external": "需確認外部注入", "unknown": "待確認"}
-DB_KINDS = {"connection": "連線", "database": "資料庫", "table": "資料表",
-            "column": "欄位", "view": "View", "procedure": "預存程序"}
-EXTERNAL_KINDS = {"ftp", "sftp", "redis", "kafka", "other"}
-INTRODUCTIONS = {"first-use", "resource-definition", "target-change", "access-change"}
+from resource_rules import CONFIG_STATUSES
 LABELS = {"P0": "立即處理", "P1": "上版前修正"}
 ASSESSMENTS = {"blocked": "存在已確認阻擋", "incomplete": "檢查未完成",
                "pending-confirmation": "待核對上版條件", "no-blockers-found": "已檢查範圍未發現阻擋"}
@@ -107,8 +104,8 @@ def validate_citations(items, manifest, context, *, snapshots=None, analyses=Non
         draft_require(ev.safe_path(path), "證據路徑必須是安全的 Repo 相對路徑。")
         draft_require(repo in catalog, "證據 Repo 不在固定 catalog。")
         draft_require(isinstance(source, str) and source in {
-            "base", "head", "merge-base", "merge-preview", "merge-parent", "supporting"}, "未知的證據來源。")
-        draft_require((repo == "entry") == (source != "supporting"), "證據來源與 Repo 角色不符。")
+            "base", "head", "merge-base", "merge-preview", "merge-parent", *rollout_review.SOURCES}, "未知的證據來源。")
+        draft_require((repo == "entry") == (source not in rollout_review.SOURCES), "證據來源與 Repo 角色不符。")
         fixed = {"base": manifest["base_sha"], "head": manifest["head_sha"],
                  "merge-base": manifest.get("merge_base")}
         if source == "merge-preview":
@@ -119,9 +116,10 @@ def validate_citations(items, manifest, context, *, snapshots=None, analyses=Non
             parents = {p for merge in manifest["merge_commits"] for p in merge["parents"]}
             draft_require(ref in parents, "merge-parent 版本不在固定紀錄內。")
             reference = ref
-        elif source == "supporting":
+        elif source in rollout_review.SOURCES:
             draft_require(catalog[repo]["status"] == "captured", "關聯 Repo 沒有固定版本。")
-            reference = catalog[repo]["ref"]
+            reference = rollout_review.peer_ref(catalog[repo], source)
+            draft_require(reference is not None, "關聯 Repo 沒有這個指定版本。")
         else:
             reference = fixed[source]
         ev.require(isinstance(reference, str) and ev.SHA.fullmatch(reference), "固定來源版本無效。")
@@ -244,7 +242,8 @@ def draft_citation_requests(draft, manifest):
         return []
     requests = []
     fields = ("coverage", "merge_parent_review", "code_risks", "config_changes", "db_changes",
-              "external_changes", "supporting_coverage", "functional_chain", "dependency_coverage")
+              "external_changes", "supporting_coverage", "functional_chain", "dependency_coverage",
+              "rollout_checks", "history_reviews")
     if "api" in resource_rules.dependency_categories(manifest):
         fields += ("api_changes",)
     for field in fields:
@@ -273,9 +272,9 @@ def validate_result(draft, manifest, context, *, on_metrics=None):
     began = time.perf_counter()
     with ev.operation_cache(manifest, context) as operation:
         try:
-            ev.validate_recorded_searches(context, manifest)
+            recorded = ev.validate_recorded_searches(context, manifest)
             ev._prefetch_reads(manifest, context, draft_citation_requests(draft, manifest))
-            return _validate_result(draft, manifest, context)
+            return _validate_result(draft, manifest, context, recorded)
         finally:
             operation["metrics"].update(
                 validation_seconds=time.perf_counter() - began,
@@ -288,7 +287,7 @@ def validate_result(draft, manifest, context, *, on_metrics=None):
                 on_metrics(operation["metrics"].copy())
 
 
-def _validate_result(draft, manifest, context):
+def _validate_result(draft, manifest, context, recorded):
     snapshots = {}
     analyses = {}
     index = review_worklist.ValidationIndex(manifest)
@@ -317,11 +316,10 @@ def _validate_result(draft, manifest, context):
     if layout is not None:
         result["report_layout"] = layout
     required_categories = set(resource_rules.dependency_categories(manifest))
-    dependency_groups = [("config_changes", "C", CONFIG_KINDS), ("db_changes", "D", set(DB_KINDS)),
-                         ("external_changes", "E", EXTERNAL_KINDS)]
+    dependency_groups = [("config_changes", "C"), ("db_changes", "D"), ("external_changes", "E")]
     if "api" in required_categories:
-        dependency_groups.append(("api_changes", "A", {"api"}))
-    dependency_fields = tuple(field for field, _, _ in dependency_groups)
+        dependency_groups.append(("api_changes", "A"))
+    dependency_fields = tuple(field for field, _ in dependency_groups)
     for field in ("coverage", "code_risks", *dependency_fields, "dependency_coverage"):
         draft_require(isinstance(draft.get(field), list), f"{field} 必須是陣列。")
     noop = coverage_policy.ancestor_noop(manifest)
@@ -416,7 +414,7 @@ def _validate_result(draft, manifest, context):
         risks.append(risk)
     result["code_risks"] = risks
     searches = {}
-    for field, prefix, kinds in dependency_groups:
+    for field, prefix in dependency_groups:
         changes = []
         identities = set()
         for number, item in enumerate(draft[field], 1):
@@ -424,12 +422,9 @@ def _validate_result(draft, manifest, context):
                        f"{field} 編號須連續。")
             change = {k: text(item.get(k), k) for k in
                       ("id", "kind", "name", "description", "baseline_reason", "recommendation")}
-            draft_require(change["kind"] in kinds, f"{field} 類型無效。")
+            for key, message in resource_rules.field_errors(field, item):
+                raise DraftValidationError(message, pointer=f"/{field}/{number-1}/{key}")
             change["introduction"] = item.get("introduction", "resource-definition" if field == "api_changes" else "first-use")
-            draft_require(isinstance(change["introduction"], str) and change["introduction"] in INTRODUCTIONS,
-                          "新增依賴判定類型無效。")
-            if field == "api_changes":
-                draft_require(change["introduction"] == "resource-definition", "新增 API 須使用 resource-definition。")
             if "api" in required_categories and resource_rules.new_definition_needs_preview(field, change):
                 draft_require(final_pair[0] == "merge-preview", "新增 API、設定檔或資料表定義須有乾淨合併預覽。")
             change["evidence"] = cached_citations(item.get("evidence", []), manifest, context)
@@ -444,11 +439,11 @@ def _validate_result(draft, manifest, context):
                 draft_require(isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{64}", identifier),
                               "基礎搜尋紀錄 ID 無效。")
                 if identifier not in searches:
-                    searches[identifier] = ev.validate_baseline_search(context, manifest, identifier)
+                    searches[identifier] = ev.linked_search(recorded, identifier, "entry", "base",
+                                                             require=draft_require)
             change["baseline_searches"] = identifiers
             if field == "config_changes":
                 status = item.get("definition_status")
-                draft_require(isinstance(status, str) and status in CONFIG_STATUSES, "設定定義狀態無效。")
                 change["definition_status"] = status
                 change["definition_evidence"] = cached_citations(
                     item.get("definition_evidence", []), manifest, context)
@@ -456,25 +451,25 @@ def _validate_result(draft, manifest, context):
                     draft_require(any(e["repo"] == "entry" and (e["source"], e["ref"]) == final_pair
                                    for e in change["definition_evidence"]),
                                "已有定義須附最終版本中的設定定義證據。")
-                identity = (change["kind"], change["name"])
-            elif field == "api_changes":
-                identity = change["name"]
-            else:
+            elif field != "api_changes":
                 change["connection"] = text(item.get("connection"), "connection")
-                change["resolution"] = item.get("resolution")
-                draft_require(isinstance(change["resolution"], str) and change["resolution"] in {"identified", "unknown"},
-                              "資源辨識狀態無效。")
-                identity = (change["connection"], change["kind"], change["name"])
-            draft_require(identity not in identities, "同一新增使用項目不應重複列出。")
+                change["resolution"] = item["resolution"]
+                if "deployment_scope" in item:
+                    change["deployment_scope"] = item["deployment_scope"]
+            identity = resource_rules.identity(field, change)
+            if identity in identities:
+                raise DraftValidationError("同一新增使用項目不應重複列出。", code="duplicate_dependency",
+                                           pointer=f"/{field}/{number-1}/name")
             identities.add(identity)
             changes.append(change)
         result[field] = changes
     result["baseline_searches"] = [{"id": identifier, "query": record["query"],
                                    "repo": record["repo"], "ref": record["ref"],
                                    "ignore_case": record["ignore_case"],
-                                   "match_count": len(record["matches"])}
+                                   "match_count": record["match_count"]}
                                   for identifier, record in searches.items()]
-    result.update(chain_review.validate(draft, manifest, context, cached_citations, require=draft_require))
+    result.update(chain_review.validate(draft, manifest, context, cached_citations,
+                                        recorded=recorded, require=draft_require))
     unrelated = {c["repo"] for c in result["supporting_coverage"] if c["status"] == "unrelated"}
     draft_require(not any(e["repo"] in unrelated for risk in risks for e in risk["evidence"]), "風險不能引用已判定無關的 Repo。")
     categories, resource_complete = {}, True
@@ -500,9 +495,7 @@ def _validate_result(draft, manifest, context):
     draft_require(not (missing_categories - {"api"}), "缺少設定、DB 或外部資源類型覆蓋。")
     draft_require(not missing_categories, "缺少 API 覆蓋。")
     result["dependency_coverage"] = list(categories.values())
-    result["checklist"] = resource_rules.build_checklist(result)
-    for dependency in resource_rules.dependencies(result):
-        dependency["checklist_ids"] = [c["id"] for c in result["checklist"] if c["dependency_id"] == dependency["id"]]
+    resource_rules.attach_checklist(result)
     result["environment_status"] = "待人工核對" if result["checklist"] else "未驗證實際環境"
     # Complete means the documented static scope is covered, never that production is ready.
     unresolved = any(c["definition_status"] == "unknown" for c in result["config_changes"])
@@ -510,12 +503,27 @@ def _validate_result(draft, manifest, context):
     unresolved |= any(d["resolution"] == "unknown" for d in result["external_changes"])
     complete = manifest["context_complete"] and all(v["status"] == "reviewed" for v in covered.values())
     complete = complete and not unresolved and result["chain_complete"] and resource_complete and parents_complete
+    def field_error(code, pointer, message):
+        raise DraftValidationError(message, code=code, pointer=pointer)
+
+    result["risk_index"], result["history"] = review_history.compare(
+        manifest, draft, draft["code_risks"], lambda items, at: cached_citations(items, manifest, context),
+        field_error, validation_index=index)
+    if manifest.get("previous_review"):
+        result["previous_review"] = {k: v for k, v in manifest["previous_review"].items() if k != "risks"}
+    result["candidate_reviews"] = release_candidates.review(draft, manifest, field_error)
+    candidate_gaps = release_candidates.gaps(result["candidate_reviews"])
+    pairs = rollout_review.validate(manifest, draft,
+        lambda items, at: cached_citations(items, manifest, context), field_error)
+    result["rollout_checks"] = pairs
+    rollout_gaps = rollout_review.gaps(pairs)
+    complete = complete and not candidate_gaps and not rollout_gaps
     result["review_complete"] = complete
     if complete and review_worklist.default_summary(result["summary"]):
         raise DraftValidationError("完整審查須更新預設摘要，說明本次固定版本的結論。",
                                    code="summary.placeholder", pointer="/summary")
     result["status"] = "靜態檢查完成" if complete else "檢查未完成"
-    if complete and not expected:
+    if complete and not expected and not pairs:
         result["status"] = "沒有差異"
     result["identity"] = {key: manifest.get(key) for key in
                           ("project", "repo", "base_input", "head_input", "base_resolved_ref", "head_resolved_ref", "base_sha", "head_sha",
@@ -531,7 +539,7 @@ def _validate_result(draft, manifest, context):
                                ("snapshot_policy", "capture_completed_at", "workspace_instructions", "diff_roots")})
     if "coverage_policy" in manifest:
         result["identity"]["coverage_policy"] = manifest["coverage_policy"]
-    result["context_gaps"] = list(manifest["context_gaps"])
+    result["context_gaps"] = list(manifest["context_gaps"]) + candidate_gaps + rollout_gaps
     if not parents_complete:
         result["context_gaps"].append("必要 merge-parent 尚未對照最終版本。")
     result["merge_status"] = (manifest.get("merge_preview") or {}).get("status")
@@ -618,18 +626,50 @@ def static_body(body):
 
 def render_checklist(result):
     lines = [CHECKLIST_START, "### 人工核對紀錄", ""]
+    rows = {}
+    for item in result["checklist"]:
+        rows.setdefault(item["dependency_id"], []).append(item)
     for dependency in resource_rules.dependencies(result):
         lines += [f"#### [{dependency['id']}｜{dependency['name']}](#{dependency['id']})", "",
                   "| 編號 | 核對事項 | 狀態 | 核對人 | 日期 | 工單／驗證證據 | 不適用理由 |",
                   "| --- | --- | --- | --- | --- | --- | --- |"]
-        for item in result["checklist"]:
-            if item["dependency_id"] == dependency["id"]:
-                lines.append(f"| <a id=\"{item['id']}\"></a>{item['id']} | {cell(item['question'])} | 待確認 | | | | |")
+        for item in rows.get(dependency["id"], []):
+            lines.append(f"| <a id=\"{item['id']}\"></a>{item['id']} | {cell(item['question'])} | 待確認 | | | | |")
         lines.append("")
     if not result["checklist"]:
         lines += ["本次沒有新增依賴的自動核對項。", ""]
     lines.append(CHECKLIST_END)
     return "\n".join(lines)
+
+
+def overview(result):
+    def ratio(rows, statuses):
+        return f"{sum(row['status'] in statuses for row in rows)} / {len(rows)}" if rows else "無適用項目"
+
+    coverage = result["dependency_coverage"]
+    if any(c["kind"] == "api" and c["status"] == "not-reviewed" for c in result.get("candidate_reviews", [])):
+        # Several unresolved routes still represent only one incomplete category.
+        coverage = [dict(row, status="not-reviewed") if row["kind"] == "api" and row["status"] == "reviewed"
+                    else row for row in coverage]
+    api_status = next((r["status"] for r in coverage if r["kind"] == "api"), None)
+    if api_status is None:
+        api_count = "未評估"
+    elif api_status == "not-applicable":
+        api_count = "不適用"
+    else:
+        count = len(result["api_changes"])
+        api_count = str(count) if api_status == "reviewed" else (f"待查，已列出 {count} 項" if count else "待查")
+    unread = result.get("unread_evidence")
+    reading = "無進度紀錄" if unread is None else (
+        f"{unread['pending_pages']} 筆" + ("，另有未讀游標" if unread["has_cursor"] else ""))
+    return ["| 檢查項目 | 產生報告時的結果 |", "| --- | --- |",
+            f"| 變更路徑已審查 | {ratio(result['coverage'], {'reviewed'})} |",
+            f"| 關聯 Repo 已核對（含無關與不適用） | {ratio(result['supporting_coverage'], {'reviewed', 'unrelated', 'not-applicable'})} |",
+            f"| 部署依賴分類已核對（含不適用） | {ratio(coverage, {'reviewed', 'not-applicable'})} |",
+            f"| 待讀分頁 | {reading} |",
+            f"| 新增 API／設定檔／資料表 | {api_count} / "
+            f"{sum(c['kind'] == 'config-file' and c['introduction'] == 'resource-definition' for c in result['config_changes'])} / "
+            f"{sum(c['kind'] == 'table' and c['introduction'] == 'resource-definition' for c in result['db_changes'])} |", ""]
 
 
 def render_markdown(result):
@@ -662,7 +702,7 @@ def render_markdown(result):
              f"- 入口 Repo：{code_span(identity['project'])}",
              f"- 合併方向：{code_span(identity['head_input'])}（{code_span(identity['head_sha'][:8])}） → "
              f"{code_span(identity['base_input'])}（{code_span(identity['base_sha'][:8])}）", "",
-             "## 問題總攬", "",
+             *overview(result), "## 問題總攬", "",
              "| 項目 | 等級 | 問題 | 什麼情況下發生 | 會看到的影響 | 確認方式 |",
              "| --- | --- | --- | --- | --- | --- |"]
     if result["merge_status"] == "conflicts":
@@ -734,9 +774,12 @@ def _render_legacy(result, *, sectioned=False):
                   "**建議改善方式**", "", *paragraphs(risk["recommendation"], technical["engineering_fix"])]
     if not result["blocker_count"]:
         lines += ["已檢查範圍未發現有證據的直接阻擋；待確認條件與缺口見後文。", ""]
+    if result.get("previous_review"):
+        lines += review_history.render(result["previous_review"], result["history"],
+                                        lambda items: citations(items, repo_names))
     scope_at = len(lines)
     lines += ["## 範圍與限制", "",
-              "本次只審查指定 Repo 的已提交差異；其他 Repo 的擷取時 HEAD 是功能鏈佐證。",
+              "本次審查入口已提交差異。關聯 Repo 依指定上版版本或擷取時 HEAD 佐證，未驗證正式環境版本。",
               "結論只適用本次固定版本；擷取後分支移動不改寫本次結果。", ""]
     lines += [f"- {gap}" for gap in result["review_gaps"]]
     lines += [f"- {limit}" for limit in result["limitations"]]
@@ -755,11 +798,14 @@ def _render_legacy(result, *, sectioned=False):
             status = "新增 API"
         else:
             status = "待解析目標" if dependency["resolution"] == "unknown" else "已辨識目標"
+        scope = dependency.get("deployment_scope")
+        scope_lines = ([f"部署目標 {code_span(scope['target'])}，服務身分 {code_span(scope['service_identity'])}。"]
+                       if scope else [])
         lines += [f"<a id=\"{dependency['id']}\"></a>", "",
                   f"#### {dependency['id']}｜{dependency['name']}", "",
                   f"{dependency['description']}（{status}）",
                   f"連線／用途：{dependency.get('connection', '入口服務' if kind == 'api' else '入口服務設定')}。",
-                  f"**上版準備**：{dependency['recommendation']}", "",
+                  *scope_lines, f"**上版準備**：{dependency['recommendation']}", "",
                   "**核對項**：" + "、".join(f"[{kid}](#{kid})" for kid in dependency["checklist_ids"]), ""]
     if not dependencies:
         lines += ["本次未辨識到新增依賴。", ""]
@@ -799,6 +845,16 @@ def _render_legacy(result, *, sectioned=False):
         for identifier in dependency["baseline_searches"]:
             record = records[identifier]
             lines.append(f"- 基礎全 Repo 搜尋：命中 {record['match_count']}；紀錄 {identifier}")
+        lines.append("")
+    if result.get("rollout_checks"):
+        lines += rollout_review.render(result["rollout_checks"], identity["repositories"],
+                                        lambda items: citations(items, repo_names))
+    if result.get("candidate_reviews"):
+        lines += ["### 變更候選核對", "", "候選源自差異掃描，須另以固定版本核對用途及影響。", ""]
+        for row in result["candidate_reviews"]:
+            location = row["path"] + (f":{row['line']}" if row["line"] else "")
+            lines.append(f"- {row['id']} {release_candidates.LABELS[row['rule']]} {code_span(location)}"
+                         f"｜{release_candidates.DISPOSITIONS[row['status']]} {row['reason']}")
         lines.append("")
     lines += ["### 關聯 Repo 與功能鏈", "",
               "| Repo | 固定本機分支 | SHA | 狀態 |", "| --- | --- | --- | --- |"]
@@ -841,7 +897,7 @@ def redact_result(validated):
     for source, change in zip(validated["config_changes"], result["config_changes"]):
         if source["kind"] == "config-key":
             change["name"] = configuration_key(source["name"])
-    result["checklist"] = resource_rules.build_checklist(result)
+    resource_rules.attach_checklist(result, resource_rules.table_groups(validated))
     result["review_gaps"] = review_gaps(result)
     result["gap_count"] = len(result["review_gaps"])
     return result
@@ -850,6 +906,7 @@ def redact_result(validated):
 def review_outcome(result):
     """Project the authoritative validation result, never infer from a draft."""
     return {"schema": "ReleaseReviewOutcome/v1", "outcome_available": True,
+            "risk_index": result.get("risk_index", []),
             "review_complete": result["review_complete"], "review_status": result["status"],
             "gaps": list(result["review_gaps"]), "review_gaps": list(result["review_gaps"]),
             "context_gaps": list(result["context_gaps"]), "chain_gaps": list(result["chain_gaps"]),
@@ -862,6 +919,10 @@ def review_outcome(result):
                 "parents": [row["id"] for row in result["merge_parent_review"] if row["status"] != "reviewed"],
                 "repositories": [row["repo"] for row in result["supporting_coverage"] if row["status"] == "not-reviewed"],
                 "dependencies": [row["kind"] for row in result["dependency_coverage"] if row["status"] == "not-reviewed"],
+                **({"rollout": [r["id"] for r in result["rollout_checks"] if r["status"] != "compatible"]}
+                   if result.get("rollout_checks") else {}),
+                **({"candidates": [r["id"] for r in result["candidate_reviews"] if r["status"] == "not-reviewed"]}
+                   if result.get("candidate_reviews") else {}),
                 "pending_confirmation_count": result["pending_count"]}}
 
 
@@ -876,7 +937,7 @@ def publish_report(context, draft_path, *, retain_on_validation_error=False,
 
 
 def _publish_report(context, draft_path, *, retain_on_validation_error, on_stage, on_published,
-                    on_review_outcome, on_validation_metrics, cleanup_context, verify_manifest):
+                   on_review_outcome, on_validation_metrics, cleanup_context, verify_manifest, unread=None):
     context = review_session.validate_session(context, standalone=verify_manifest is None)
     retain_context = False
     try:
@@ -900,7 +961,16 @@ def _publish_report(context, draft_path, *, retain_on_validation_error, on_stage
         try:
             # The facade's cheap check aggregates field mistakes before this
             # one full, independent source/citation validation.
-            result = redact_result(validate_result(draft, manifest, context, on_metrics=on_validation_metrics))
+            result = validate_result(draft, manifest, context, on_metrics=on_validation_metrics)
+            if unread is not None:
+                result["unread_evidence"] = unread
+            if unread and any(unread.values()):
+                detail = f"尚有 {unread['pending_pages']} 筆待讀分頁" + ("及未讀游標" if unread["has_cursor"] else "") + "。"
+                if result["review_complete"]:
+                    raise DraftValidationError(detail + "請先讀完並確認，或將未完成的審查項目列明缺口。",
+                                               code="evidence.unread", pointer="/progress")
+                result["context_gaps"].append(detail)
+            result = redact_result(result)
         except DraftValidationError:
             if retain_on_validation_error:
                 coverage_policy.validate(manifest, context)
@@ -924,6 +994,7 @@ def _publish_report(context, draft_path, *, retain_on_validation_error, on_stage
                     "release_assessment": result["release_assessment"],
                     "blocker_count": result["blocker_count"], "pending_count": result["pending_count"],
                     "gap_count": result["gap_count"],
+                    "risk_index_sha256": review_history.index_digest(result["risk_index"]),
                     "context_sha256": hashlib.sha256((context / "manifest.json").read_bytes()).hexdigest(),
                     "static_body_sha256": hashlib.sha256(static_body(body).encode("utf-8")).hexdigest()}
         marker = base64.b64encode(ev.canonical(metadata)).decode("ascii")

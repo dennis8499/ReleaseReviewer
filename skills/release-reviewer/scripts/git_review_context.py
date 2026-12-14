@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from datetime import datetime, timezone
 
 sys.dont_write_bytecode = True
@@ -21,6 +22,7 @@ import group_context
 import review_session
 import review_worklist
 import resource_rules
+import release_candidates
 import frozen_evidence
 import review_runtime
 import merge_parent_coverage
@@ -81,14 +83,16 @@ def capture_summary_v2(manifest: dict) -> dict:
     return result
 
 
-def worktree_fingerprint(repo: Path) -> str:
+def worktree_fingerprint(repo: Path, *, no_fsmonitor=False) -> str:
     """Hash the index, HEAD and saved files without following file symlinks."""
     digest = hashlib.sha256()
     digest.update(str(git.run_git(repo, ["rev-parse", "HEAD"])).encode())
     index = git.git_path(repo, "index")
     digest.update(index.read_bytes() if index.exists() else b"no-index")
-    tracked = set(str(git.run_git(repo, ["ls-files", "-z"])).split("\0"))
-    paths = str(git.run_git(repo, ["ls-files", "-co", "--exclude-standard", "-z"]))
+    # Limit the override to index enumeration. Never write local/global Git config.
+    prefix = ["-c", "core.fsmonitor=false"] if no_fsmonitor else []
+    tracked = set(str(git.run_git(repo, [*prefix, "ls-files", "-z"])).split("\0"))
+    paths = str(git.run_git(repo, [*prefix, "ls-files", "-co", "--exclude-standard", "-z"]))
     for relative in sorted(set(paths.split("\0")) - {""}):
         if relative.startswith("review-reports/") and relative not in tracked:
             continue
@@ -231,7 +235,9 @@ def _build_manifest(args: argparse.Namespace) -> dict:
         workspace_instructions = frozen_evidence.capture_workspace_instructions(
             session, git.workspace_roots(workspace, workspace_file), repositories)
         catalog_gaps.extend(preflight_sources(session, catalog))
-        before = worktree_fingerprint(repo)
+        started = time.perf_counter()
+        before = worktree_fingerprint(repo, no_fsmonitor=args.no_fsmonitor)
+        first_scan = time.perf_counter() - started
         if any(git.remote_target_for_ref(repo, value) for value in (args.base, args.head)):
             active = coordination.ACTIVE.get()
             journal = PrivateRefs(repo, active.identifier if active else None)
@@ -280,14 +286,20 @@ def _build_manifest(args: argparse.Namespace) -> dict:
         else:
             release_changes = git.collect_changes(repo, base, preview["tree_sha"], env=preview_env)
             (session / "release.patch").write_bytes(git.run_git(
-                repo, ["diff", *git.DIFF_FLAGS, "--binary", "--find-renames",
+                repo, ["-c", "diff.suppressBlankEmpty=false", "diff", "--no-color", *git.DIFF_FLAGS,
+                       "--src-prefix=a/", "--dst-prefix=b/", "--binary", "--find-renames",
                        "--find-copies", base, preview["tree_sha"], "--"],
                 binary=True, env=preview_env))
         all_changes = changes + release_changes + (preview or {}).get("changed_files", [])
         for item in all_changes:
             if "160000" in (item.get("old_mode"), item.get("new_mode")):
                 gaps.append(f"僅取得 submodule 版本指標，未審查內部內容：{item['path']}")
-        unchanged = before == worktree_fingerprint(repo)
+        started = time.perf_counter()
+        unchanged = before == worktree_fingerprint(repo, no_fsmonitor=args.no_fsmonitor)
+        metrics = git.CAPTURE_METRICS.get()
+        if metrics is not None:
+            metrics["worktree_scan"] = {"fsmonitor_disabled": args.no_fsmonitor, "before_seconds": first_scan,
+                                        "after_seconds": time.perf_counter() - started}
         if not unchanged:
             gaps.append("擷取期間偵測到本機工作檔、HEAD 或暫存區異動。")
         merge_commits = git.merge_commit_records(repo, diff_base, head)
@@ -310,7 +322,10 @@ def _build_manifest(args: argparse.Namespace) -> dict:
             if item["status"] != "captured":
                 continue
             try:
-                frozen_evidence.seal(session, item, [item["ref"]])
+                refs = [item["ref"]]
+                if "rollout" in item:
+                    refs.append(item["rollout"]["current"])
+                frozen_evidence.seal(session, item, refs)
             except (OSError, ValueError, git.ReviewContextError) as exc:
                 item.update(status="unavailable", reason=str(exc), ref=None)
                 item.pop("snapshot", None)
@@ -347,6 +362,13 @@ def _build_manifest(args: argparse.Namespace) -> dict:
         if ancestor_path is not None:
             manifest["ancestor_path"] = ancestor_path
         git.capture_phase("manifest-finalize")
+        if getattr(args, "_previous_review", None):
+            manifest["previous_review"] = args._previous_review
+        if preview["status"] == "clean" and release_changes:
+            with (session / "release.patch").open("rb") as patch:
+                candidates = release_candidates.scan(release_changes, patch)
+            if candidates:
+                manifest["release_candidates"] = candidates
         manifest["diff_roots"] = review_worklist.diff_roots(manifest)
         manifest["merge_parent_policy"] = merge_parent_coverage.POLICY
         manifest["required_merge_views"] = merge_parent_coverage.required(
@@ -380,6 +402,7 @@ def parse_args(argv=None):
     parser.add_argument("--head", required=True)
     parser.add_argument("--workspace-context-json", type=json.loads, default={})
     parser.add_argument("--context-dir")
+    parser.add_argument("--no-fsmonitor", action="store_true")
     parser.add_argument("--git-timeout", type=float, default=180.0)
     parser.add_argument("--pretty", action="store_true")
     parser.add_argument("--summary-v2", action="store_true", help="Compact catalog without full tree inventories")

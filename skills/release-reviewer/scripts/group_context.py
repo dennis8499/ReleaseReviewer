@@ -5,6 +5,7 @@ from pathlib import Path
 import stat
 
 import git_support as git
+import rollout_review
 
 
 def is_link(path: Path) -> bool:
@@ -99,9 +100,18 @@ def catalog(repositories: list[Path], entry: Path, hints: dict) -> tuple[list[di
             raise git.ReviewContextError("defaultBranch 必須是文字或 null。")
     gaps = [f"工作區提供的 Repo 不存在或未通過 Git 根目錄核對：{h['path']}"
             for h in records if git.normalize_path(h["path"]) not in repositories]
+    plans = {}
+    for hint in records:
+        if "rollout" in hint:
+            target = git.normalize_path(hint["path"])
+            if target not in repositories or target == entry or target in plans:
+                raise ValueError("rollout 須唯一指向工作區內的關聯 Repo。")
+            plans[target] = hint["rollout"]
     result = [{"id": "entry", "name": entry.name, "path": str(entry), "role": "entry", "status": "captured"}]
     for number, repo in enumerate((p for p in repositories if p != entry), 1):
         item = supporting(repo, f"repo-{number:03}", records)
+        if repo in plans:
+            rollout_review.pin(item, plans[repo])
         result.append(item)
         if item["status"] != "captured":
             gaps.append(f"{repo.name} 關聯版本未取得：{item['reason']}")

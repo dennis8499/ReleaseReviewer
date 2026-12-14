@@ -13,7 +13,21 @@ def nonempty(value, label, require=ev.require):
     return value.strip()
 
 
-def validate(draft, manifest, context, citations, *, require=ev.require):
+def endpoint_error(left, right, evidence, catalog, final):
+    """A Repo-only graph is sound only if every edge proves the same version of each endpoint."""
+    endpoints = {left, right}
+    if not endpoints <= {e["repo"] for e in evidence}:
+        return "chain_evidence", "功能鏈須附兩端固定版本證據。"
+    proven = {(e["repo"], e["source"], e["ref"]) for e in evidence}
+    if "entry" in endpoints and ("entry", *final) not in proven:
+        return "chain_final_source", "功能鏈入口須引用最終受審版本。"
+    for repo in sorted(endpoints - {"entry"}):
+        if (repo, "supporting", catalog[repo]["ref"]) not in proven:
+            return "chain_peer_source", f"功能鏈端點 {repo} 須引用 supporting 的固定版本證據。"
+    return None
+
+
+def validate(draft, manifest, context, citations, *, recorded, require=ev.require):
     noop = coverage_policy.ancestor_noop(manifest)
     catalog = {r["id"]: r for r in manifest["repositories"]}
     for field in ("supporting_coverage", "functional_chain", "chain_gaps"):
@@ -44,7 +58,7 @@ def validate(draft, manifest, context, citations, *, require=ev.require):
         for identifier in ids:
             require(isinstance(identifier, str) and len(identifier) == 64
                     and all(c in "0123456789abcdef" for c in identifier), "關聯搜尋紀錄 ID 無效。")
-            searches[identifier] = ev.validate_search(context, manifest, identifier, source="supporting", repo=repo)
+            searches[identifier] = ev.linked_search(recorded, identifier, repo, "supporting", require=require)
         coverage[repo] = {"repo": repo, "status": status, "reason": reason, "evidence": evidence, "searches": ids}
     require(set(coverage) == set(catalog) - {"entry"}, "未列出所有關聯 Repo 的功能鏈判定。")
     require(not noop or not draft["functional_chain"], "祖先無差異範圍不能新增功能鏈。")
@@ -67,10 +81,9 @@ def validate(draft, manifest, context, citations, *, require=ev.require):
         link["diff_reason"] = item.get("diff_reason", "未提供")
         require(all(coverage[r]["status"] != "unrelated" for r in {left, right} - {"entry"}), "功能鏈不能引用已判定無關的 Repo。")
         if link["status"] == "reviewed":
-            require({left, right} <= {e["repo"] for e in link["evidence"]}, "功能鏈須附兩端固定版本證據。")
-            if "entry" in {left, right}:
-                require(any(e["repo"] == "entry" and (e["source"], e["ref"]) == final for e in link["evidence"]),
-                           "功能鏈入口須引用最終受審版本。")
+            problem = endpoint_error(left, right, link["evidence"], catalog, final)
+            if problem:
+                require(False, problem[1])
             graph[left].add(right)
             graph[right].add(left)
         else:
@@ -89,5 +102,5 @@ def validate(draft, manifest, context, citations, *, require=ev.require):
     return {"supporting_coverage": list(coverage.values()), "functional_chain": links,
             "chain_gaps": draft["chain_gaps"], "chain_complete": complete,
             "supporting_searches": [{"id": identifier, "repo": record["repo"], "ref": record["ref"],
-                                     "query": record["query"], "match_count": len(record["matches"])}
+                                     "query": record["query"], "match_count": record["match_count"]}
                                     for identifier, record in searches.items()]}

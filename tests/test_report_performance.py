@@ -6,6 +6,28 @@ from support import *
 
 
 class ReportPerformanceTests(RepoTest):
+    def test_verified_ledger_decodes_once_and_retains_only_metadata_even_if_uncited(self):
+        context, manifest, draft = self.full_draft()
+        result = evidence.search(manifest, context, "head", "def", ignore_case=True)
+        identifier = evidence.record_search(context, result)
+        path = context / "searches" / f"{identifier}.json"
+        self.assertGreater(len(result["matches"]), 0)
+        runtime = evidence.review_runtime
+        with evidence.operation_cache(manifest, context) as state, \
+                patch.object(runtime, "path_read_text", wraps=runtime.path_read_text) as reads:
+            records = evidence.validate_recorded_searches(context, manifest)
+            self.assertEqual(len(records), state["search_runs"])
+            self.assertEqual(1, sum(call.args[0] == path for call in reads.call_args_list))
+            self.assertFalse(any("matches" in row for row in records.values()))
+            self.assertEqual({"repo": "entry", "source": "head", "ref": manifest["head_sha"],
+                              "query": "def", "ignore_case": True, "match_count": len(result["matches"])},
+                             records[identifier])
+        self.assertEqual(result, evidence.validate_search(context, manifest, identifier, source="head"))
+        result["matches"].pop()
+        path.write_text(json.dumps(result), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "摘要"):
+            release_report.validate_result(draft, manifest, context)
+
     def full_draft(self):
         context, manifest = self.capture()
         draft = draft_for(manifest)

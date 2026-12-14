@@ -112,9 +112,10 @@ class CapturePreflightTests(RepoTest):
             calls.append((Path(repo), tuple(args)))
             return original(repo, args, **kwargs)
 
-        def trace_fingerprint(repo):
+        def trace_fingerprint(repo, *, no_fsmonitor=False):
+            self.assertFalse(no_fsmonitor)
             fingerprints.append(repo)
-            return fingerprint(repo)
+            return fingerprint(repo, no_fsmonitor=no_fsmonitor)
 
         active_args = context_helper.parse_args(["--workspace", str(self.root), "--project", str(self.repo),
                                                  "--base", "origin/main", "--head", "origin/feature"])

@@ -23,6 +23,7 @@ import review_session
 import frozen_evidence
 import git_support as git
 import review_runtime
+import rollout_review
 
 SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 SEARCH_FLAGS = ("grep", "--no-textconv", "--full-name", "-I", "-n", "-z", "-F")
@@ -152,6 +153,10 @@ def load_manifest(context: Path, *, full=True) -> dict:
                 refs.update(p for m in manifest["merge_commits"] for p in m["parents"])
                 if manifest["merge_preview"].get("tree_sha"):
                     refs.add(manifest["merge_preview"]["tree_sha"])
+            if item.get("rollout"):
+                require(item["role"] == "supporting" and item["rollout"]["planned"] == item["ref"],
+                        "聯合上版版本與關聯 Repo 不符。")
+                refs.add(item["rollout"]["current"])
             require(refs <= set(item["snapshot"]["sources"]), "快照缺少必要固定版本。")
     require("entry" in identifiers, "缺少入口 Repo。")
     require(type(manifest.get("context_complete")) is bool, "context_complete 無效。")
@@ -185,16 +190,16 @@ def source_version(manifest: dict, context: Path, source: str, ref: str | None =
     selected = repository(manifest, repo)
     require(manifest.get("snapshot_policy") is not None or selected.get("snapshot") is None,
             "自足快照不能降級為可變來源。")
-    require((selected["id"] == "entry") == (source != "supporting"), "證據來源與 Repo 角色不符。")
+    require((selected["id"] == "entry") == (source not in rollout_review.SOURCES), "證據來源與 Repo 角色不符。")
     # Legacy evidence also belongs to the selected repository, not to a
     # repository/index inherited from the process that launched the review.
     env = git.local_git_environment()
     fixed = {"base": manifest["base_sha"], "head": manifest["head_sha"],
              "merge-base": manifest.get("merge_base")}
     objects = None
-    if source == "supporting":
+    if source in rollout_review.SOURCES:
         require(selected["status"] == "captured", "關聯 Repo 沒有固定版本。")
-        reference = selected["ref"]
+        reference = rollout_review.peer_ref(selected, source)
     elif source == "merge-preview":
         preview = manifest.get("merge_preview") or {}
         require(preview.get("status") == "clean", "沒有可用的乾淨合併預覽。")
@@ -506,14 +511,19 @@ def record_search(context: Path, result: dict) -> str:
     return identifier
 
 
-def validate_search(context: Path, manifest: dict, identifier: str, *, source="base", repo="entry") -> dict:
+def _read_search_record(context: Path, identifier: str) -> dict:
     require(isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{64}", identifier), "基礎搜尋紀錄 ID 無效。")
     directory = context / "searches"
     path = directory / f"{identifier}.json"
     require(not review_runtime.path_is_symlink(directory)
             and not review_runtime.path_is_symlink(path), "搜尋紀錄不能是符號連結。")
     record = json.loads(review_runtime.path_read_text(path, encoding="utf-8"))
-    require(hashlib.sha256(canonical(record)).hexdigest() == identifier, "基礎搜尋紀錄摘要不符。")
+    require(isinstance(record, dict) and hashlib.sha256(canonical(record)).hexdigest() == identifier,
+            "基礎搜尋紀錄摘要不符。")
+    return record
+
+
+def _replay_search(context, manifest, record, source, repo):
     fixed, _ = source_version(manifest, context, source,
                               ref=record.get("ref") if source == "merge-parent" else None, repo=repo)
     require(record.get("source") == source and record.get("ref") == fixed
@@ -521,6 +531,11 @@ def validate_search(context: Path, manifest: dict, identifier: str, *, source="b
     current = search(manifest, context, source, record["query"], ignore_case=record["ignore_case"],
                      ref=record.get("ref") if source == "merge-parent" else None, repo=repo)
     require(record == current, "基礎搜尋紀錄與固定來源不符。")
+
+
+def validate_search(context: Path, manifest: dict, identifier: str, *, source="base", repo="entry") -> dict:
+    record = _read_search_record(context, identifier)
+    _replay_search(context, manifest, record, source, repo)
     return record
 
 
@@ -532,15 +547,31 @@ def validate_recorded_searches(context: Path, manifest: dict):
     """Replay the authoritative ledger with the fresh publication-local cache."""
     directory = context / "searches"
     require(not review_runtime.path_is_symlink(directory), "搜尋紀錄目錄不能是符號連結。")
-    if not review_runtime.path_exists(directory):
-        return
-    for path in sorted(review_runtime.path_children(directory, suffix=".json")):
-        require(not review_runtime.path_is_symlink(path), "搜尋紀錄不能是符號連結。")
-        record = json.loads(review_runtime.path_read_text(path, encoding="utf-8"))
-        validate_search(context, manifest, path.stem, source=record.get("source"), repo=record.get("repo"))
+    records = {}
+    paths = review_runtime.path_children(directory, suffix=".json") if review_runtime.path_exists(directory) else []
+    for path in sorted(paths):
+        record = _read_search_record(context, path.stem)
+        _replay_search(context, manifest, record, record.get("source"), record.get("repo"))
+        # The publication cache already owns the replayed hits. Keep only what
+        # draft linkage and the two report projections need from the ledger.
+        records[path.stem] = {key: record[key] for key in ("repo", "source", "ref", "query", "ignore_case")}
+        records[path.stem]["match_count"] = len(record["matches"])
+        del record
+    for checkpoint in manifest.get("operations", {}).values():
+        if "search_id" in checkpoint:
+            require(checkpoint["search_id"] in records, "工作階段的搜尋紀錄遺失。")
+    return records
 
 
-SOURCES = ("base", "head", "merge-base", "merge-preview", "merge-parent", "supporting")
+def linked_search(records, identifier, repo, source, *, require):
+    """Only draft linkage is repairable. All records have already been verified."""
+    record = records.get(identifier)
+    require(record is not None and record["source"] == source and record["repo"] == repo,
+            "判定必須引用基礎版本整個 Repo 或指定關聯固定 Repo 的搜尋紀錄。")
+    return record
+
+
+SOURCES = ("base", "head", "merge-base", "merge-preview", "merge-parent", *rollout_review.SOURCES)
 REQUEST_FIELDS = {"action", "source", "ref", "repo", "path", "query", "ignore_case",
                   "line_start", "line_end", "line_count"}
 EVIDENCE_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired)

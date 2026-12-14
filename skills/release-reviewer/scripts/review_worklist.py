@@ -11,6 +11,7 @@ import evidence as ev
 import merge_parent_coverage
 import coverage_policy
 import resource_rules
+import rollout_review
 
 RISK_POLICY = "diff-causality/v1"
 SCOPE_POLICY = "review-scope/v1"
@@ -279,6 +280,17 @@ def prepare(manifest):
              "limitations": []}
     if "api" in categories:
         draft["api_changes"] = []
+    if manifest.get("previous_review"):
+        worklist["previous_review"] = manifest["previous_review"]
+        draft["history_reviews"] = []
+    pairs = rollout_review.required(manifest)
+    if pairs:
+        worklist["rollout_pairs"] = pairs
+        draft["rollout_checks"] = [{"id": p["id"], "status": "not-reviewed",
+                                    "reason": "尚未核對聯合上版版本。", "evidence": []} for p in pairs]
+    if manifest.get("release_candidates"):
+        worklist["release_candidates"] = manifest["release_candidates"]
+        draft["candidate_reviews"] = []
     return worklist, draft
 
 

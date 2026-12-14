@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -16,6 +17,9 @@ import review_paging
 import review_runtime
 import review_session
 import resource_rules
+import release_candidates
+import rollout_review
+import review_history
 
 SCHEMA = "ReleaseReviewSession/v1"
 LIMIT = 24 * 1024
@@ -108,7 +112,7 @@ PROGRESS_SCHEMA = "ReleaseReviewProgress/v1"
 UPDATES_SCHEMA = "ReleaseReviewUpdates/v1"
 MAX_UPDATES_FILE_BYTES = 1024 * 1024
 MAX_PROGRESS_BYTES = 256 * 1024
-DRAFT_UPDATE_FIELDS = {"summary", "coverage", "merge_parent_review", "code_risks", "config_changes",
+DRAFT_UPDATE_FIELDS = {"history_reviews", "rollout_checks", "candidate_reviews", "summary", "coverage", "merge_parent_review", "code_risks", "config_changes",
                        "db_changes", "external_changes", "api_changes", "dependency_coverage", "functional_chain",
                        "chain_gaps", "supporting_coverage", "next_steps", "tests_executed",
                        "tests_not_executed", "limitations"}
@@ -125,19 +129,46 @@ def empty_progress(identifier):
             "applied_updates": {}}
 
 
-def read_progress(context, identifier):
+def read_progress(context, identifier, *, required=False):
     path = progress_path(context)
     if not path.exists():
+        if required:
+            raise ValueError("Missing owned review progress.")
         return None
     state = coordination.read_json(path)
     if (not isinstance(state, dict) or state.get("schema") != PROGRESS_SCHEMA
             or state.get("request_id") != identifier or type(state.get("revision")) is not int
             or state["revision"] < 0 or not isinstance(state.get("progress"), dict)
             or not isinstance(state.get("applied_updates", {}), dict)
-            or len(review_runtime.canonical(state.get("progress", {}))) > MAX_PROGRESS_BYTES
+            or "unread_cursor" not in state["progress"]
             or len(state.get("applied_updates", {})) > 5000):
         raise ValueError("Owned review progress is invalid.")
+    validate_progress_update({}, state["progress"])
+    if "pending_update" in state:
+        pending = state["pending_update"]
+        if (not isinstance(pending, dict) or not isinstance(pending.get("update_id"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", pending["update_id"])
+                or not isinstance(pending.get("digest"), str) or not coordination.DIGEST.fullmatch(pending["digest"])
+                or ("before_draft_sha256" in pending and "draft_sha256" not in pending)
+                or any(not isinstance(pending[k], str) or not coordination.DIGEST.fullmatch(pending[k])
+                       for k in ("before_draft_sha256", "draft_sha256") if k in pending)
+                or pending["update_id"] in state.get("applied_updates", {})):
+            raise ValueError("Owned pending update is invalid.")
     return state
+
+
+def session_progress(context, identifier, job):
+    return read_progress(context, identifier, required=job.get("progress_required")) or empty_progress(identifier)
+
+
+def unread_evidence(context, identifier, state):
+    paging = review_paging.load(context, identifier, state.get("paging_artifact"))
+    return {"pending_pages": len(paging["pending"]),
+            "has_cursor": bool(state["progress"].get("unread_cursor"))}
+
+
+def pending_message(state):
+    return f"草稿更新 {state['pending_update']['update_id']} 尚未完成，請以原更新檔重送 step --updates-file。"
 
 
 def validate_progress_update(current, update):
@@ -208,6 +239,71 @@ def atomic_draft(path, draft):
         temporary.unlink(missing_ok=True)
 
 
+def _legacy_pointer(draft, pointer):
+    """Resolve numeric aliases only inside arrays. Object keys are literal."""
+    parts = []
+    for part in pointer[1:].split("/"):
+        if isinstance(draft, list) and part.isdecimal():
+            part = str(int(part))
+            draft = draft[int(part)] if int(part) < len(draft) else None
+        elif isinstance(draft, dict):
+            draft = draft.get(part.replace("~1", "/").replace("~0", "~"))
+        else:
+            draft = None
+        parts.append(part)
+    return "/" + "/".join(parts)
+
+
+def retry_patches(patches, draft=None):
+    """Check surviving replacements on already-installed, digestless journals."""
+    paths = [_legacy_pointer(draft, row["pointer"]) for row in patches]
+    last = {path: i for i, path in enumerate(paths)}
+    for i, row in enumerate(patches):
+        path = paths[i]
+        while path and last.get(path, -1) <= i:
+            path = path.rpartition("/")[0]
+        if not path:
+            yield i, row
+
+
+def _replace_fields(draft, edits):
+    for index, item in edits:
+        try:
+            # Later child edits must not change the original replacement in the journal.
+            set_draft_pointer(draft, item["pointer"], copy.deepcopy(item["value"]))
+        except ValueError as exc:
+            raise ValueError(str(exc).replace("/draft_updates/*", f"/draft_updates/{index}")) from exc
+
+
+def _prepare_draft(draft, patches, pending):
+    if not patches:
+        return draft, {}
+    before = coordination.digest(draft)
+    target = pending.get("draft_sha256") if pending else None
+    if before == target:
+        return draft, {}
+    conflict = "/draft_path 草稿與待完成更新衝突。請還原更新前或完整更新後的草稿，再用原更新檔重送。"
+    if pending and pending.get("before_draft_sha256", before) != before:
+        raise ValueError(conflict)
+    if pending and not target:
+        # A legacy journal cannot tell whether replace succeeded. Try the exact
+        # sequence first. A superseded child might be absent after installation.
+        original = copy.deepcopy(draft)
+        try:
+            _replace_fields(draft, enumerate(patches))
+        except ValueError:
+            _replace_fields(original, retry_patches(patches, original))
+            if coordination.digest(original) != before:
+                raise ValueError(conflict)
+            return original, {}
+    else:
+        _replace_fields(draft, enumerate(patches))
+    after = coordination.digest(draft)
+    if target and target != after:
+        raise ValueError(conflict)
+    return draft, {"before_draft_sha256": before, "draft_sha256": after}
+
+
 def apply_updates_file(context, identifier, updates_file):
     """Atomically checkpoint explicit draft edits and semantic-review progress."""
     with review_runtime.writer(context):
@@ -242,6 +338,9 @@ def apply_updates_file(context, identifier, updates_file):
         state_path = progress_path(context)
         state = read_progress(context, identifier) or empty_progress(identifier)
         applied = state.setdefault("applied_updates", {})
+        pending = state.get("pending_update")
+        if pending and (pending.get("update_id") != update_id or pending.get("digest") != update_digest):
+            raise ValueError("/update_id " + pending_message(state))
         previous = applied.get(update_id)
         if previous is not None:
             if previous != update_digest:
@@ -249,39 +348,30 @@ def apply_updates_file(context, identifier, updates_file):
             return {"update_id": update_id, "revision": state["revision"], "applied": True, "replayed": True}
         if len(applied) >= 5000:
             raise ValueError("/update_id limit reached for this request; avoid creating redundant progress updates.")
-        pending = state.get("pending_update")
-        if pending:
-            if pending.get("update_id") != update_id or pending.get("digest") != update_digest:
-                raise ValueError(f"/update_id {pending.get('update_id')} has an incomplete atomic update; retry that exact file first.")
-            if expected != state["revision"]:
-                raise ValueError(f"/expected_revision is stale: expected {state['revision']} after pending recovery.")
-        elif expected != state["revision"]:
+        if expected != state["revision"]:
             raise ValueError(f"/expected_revision conflict: current revision is {state['revision']}; reload status and create a new update.")
 
         draft_path = Path(context) / "review-result-draft.json"
         draft = coordination.read_json(draft_path)
         if not isinstance(draft, dict) or draft.get("schema") != "ReleaseReviewDraft/v3":
             raise ValueError("/draft_path must contain a ReleaseReviewDraft/v3 object before applying updates.")
-        for index, item in enumerate(patches):
-            if set(item) != {"pointer", "value"}:
-                raise ValueError(f"/draft_updates/{index} must contain exactly pointer and value.")
-            try:
-                set_draft_pointer(draft, item["pointer"], item["value"])
-            except ValueError as exc:
-                raise ValueError(str(exc).replace("/draft_updates/*", f"/draft_updates/{index}")) from exc
+        draft, digests = _prepare_draft(draft, patches, pending)
         progress = validate_progress_update(state["progress"], document.get("progress", {}))
         paging_artifact = state.get("paging_artifact")
         if pending:
-            paging_artifact = pending.get("paging_artifact", paging_artifact)
+            paging_artifact = review_paging.resume_update(context, identifier, paging_artifact,
+                                                         pending.get("paging_artifact"))
         elif "paging_acknowledgements" in document:
             paging = review_paging.load(context, identifier, paging_artifact)
             paging_artifact = review_paging.acknowledge(context, paging, document["paging_acknowledgements"], artifact_view)
         if not pending:
             state["pending_update"] = {"update_id": update_id, "digest": update_digest,
                                         "draft_updates": patches, "progress": progress,
+                                        **digests,
                                         **({"paging_artifact": paging_artifact} if paging_artifact else {})}
             coordination.atomic(state_path, state)
-        atomic_draft(draft_path, draft)
+        if digests and digests["before_draft_sha256"] != digests["draft_sha256"]:
+            atomic_draft(draft_path, draft)
         next_state = {"schema": PROGRESS_SCHEMA, "request_id": identifier,
                       "revision": state["revision"] + 1, "progress": progress,
                       "applied_updates": {**applied, update_id: update_digest},
@@ -352,7 +442,7 @@ def launch_preflight(args):
 
 
 def repo_index(manifest):
-    return [{key: row[key] for key in ("id", "name", "path", "role", "status", "ref") if key in row}
+    return [{key: row[key] for key in ("id", "name", "path", "role", "status", "ref", "rollout") if key in row}
             for row in manifest["repositories"]]
 
 
@@ -467,14 +557,14 @@ def diagnostics(draft, manifest, *, known_bounds=None):
             if not isinstance(repo, str) or repo not in catalog:
                 error("evidence_repo", at + "/repo", "evidence Repo must name a captured catalog identity")
                 valid = False
-            if not isinstance(source, str) or source not in (*refs, "merge-parent", "supporting"):
+            if not isinstance(source, str) or source not in (*refs, "merge-parent", *rollout_review.SOURCES):
                 error("evidence_source", at + "/source", "unknown fixed source")
                 valid = False
             if not isinstance(reference, str) or not ev.SHA.fullmatch(reference):
                 expected = None
                 if valid and catalog[repo]["status"] == "captured":
-                    if source == "supporting" and repo != "entry":
-                        expected = catalog[repo].get("ref")
+                    if source in rollout_review.SOURCES and repo != "entry":
+                        expected = rollout_review.peer_ref(catalog[repo], source)
                     elif source in refs and repo == "entry":
                         expected = refs[source]
                 error("evidence_ref", at + "/ref", "full fixed SHA is required",
@@ -484,8 +574,8 @@ def diagnostics(draft, manifest, *, known_bounds=None):
                 error("evidence_path", at + "/path", "safe Repo-relative path is required")
                 valid = False
             if valid:
-                expected_ref = catalog[repo].get("ref") if source == "supporting" else refs.get(source)
-                if ((repo == "entry") != (source != "supporting") or catalog[repo]["status"] != "captured"
+                expected_ref = rollout_review.peer_ref(catalog[repo], source) if source in rollout_review.SOURCES else refs.get(source)
+                if ((repo == "entry") != (source not in rollout_review.SOURCES) or catalog[repo]["status"] != "captured"
                         or (source == "merge-parent" and reference not in parent_refs)
                         or (source != "merge-parent" and reference != expected_ref)):
                     error("evidence_identity", at, "Repo/source/ref differs from the frozen catalog")
@@ -561,6 +651,8 @@ def diagnostics(draft, manifest, *, known_bounds=None):
             covered.add(path)
         if row.get("status") not in ("reviewed", "metadata-only", "not-reviewed"):
             error("status", f"/coverage/{i}/status", "invalid coverage status")
+        if row.get("status") != "reviewed" and not nonempty(row.get("reason")):
+            error("required", f"/coverage/{i}/reason", "incomplete coverage needs a reason")
         if row.get("status") == "reviewed" and not row.get("evidence"):
             error("evidence", f"/coverage/{i}/evidence", "reviewed coverage needs fixed evidence")
         evidence = citations(row.get("evidence", []), f"/coverage/{i}/evidence")
@@ -652,10 +744,10 @@ def diagnostics(draft, manifest, *, known_bounds=None):
             if any(peer_status.get(value) == "unrelated" for value in (left, right) if value != "entry"):
                 error("chain_disposition", at, "functional chain cannot cite an unrelated Repo")
             if row.get("status") == "reviewed":
-                if not {left, right} <= {item["repo"] for item in evidence}:
-                    error("chain_evidence", at + "/evidence", "reviewed chain needs both fixed endpoint identities")
-                if "entry" in (left, right) and not any(item["repo"] == "entry" and (item["source"], item["ref"]) == final_pair for item in evidence):
-                    error("chain_final_source", at + "/evidence", "entry endpoint needs final-version evidence")
+                problem = chain_review.endpoint_error(left, right, evidence, catalog, final_pair)
+                if problem:
+                    error(problem[0], at + "/evidence", problem[1])
+                    continue
                 graph[left].add(right)
                 graph[right].add(left)
     reached, pending = set(), ["entry"]
@@ -711,6 +803,7 @@ def diagnostics(draft, manifest, *, known_bounds=None):
     if "api" in kinds:
         item_types.append(("api_changes", "A", ("kind", "name", "description", "baseline_reason", "recommendation")))
     for field, prefix, required in item_types:
+        identities = set()
         for i, row in enumerate(rows[field]):
             if not isinstance(row, dict):
                 error("object", f"/{field}/{i}", "item must be an object")
@@ -765,9 +858,13 @@ def diagnostics(draft, manifest, *, known_bounds=None):
                     definitions = citations(row.get("definition_evidence", []), f"/{field}/{i}/definition_evidence")
                     if row.get("definition_status") == "defined" and not final_evidence(definitions):
                         error("definition_final_source", f"/{field}/{i}/definition_evidence", "defined configuration needs final entry-version definition evidence")
-                if field == "api_changes" and (row.get("kind") != "api"
-                        or row.get("introduction", "resource-definition") != "resource-definition"):
-                    error("api_definition", f"/{field}/{i}", "an API change needs kind api and introduction resource-definition")
+                for name, message in resource_rules.field_errors(field, row):
+                    error("api_definition" if field == "api_changes" else "resource_field", f"/{field}/{i}/{name}", message)
+                identity = resource_rules.identity(field, row)
+                if identity is not None:
+                    if identity in identities:
+                        error("duplicate_dependency", f"/{field}/{i}/name", "同一新增使用項目不應重複列出。")
+                    identities.add(identity)
                 if ("api" in kinds and final_pair[0] != "merge-preview"
                         and resource_rules.new_definition_needs_preview(field, row)):
                     error("definition_preview", f"/{field}/{i}/evidence", "new API, configuration file and table definitions need a clean merge preview")
@@ -799,7 +896,17 @@ def diagnostics(draft, manifest, *, known_bounds=None):
                     error("risk_changed_path", f"/{field}/{i}/evidence", "risk must cite a reviewed changed entry path")
                 if any(peer_status.get(item["repo"]) == "unrelated" for item in evidence):
                     error("risk_disposition", f"/{field}/{i}/evidence", "risk cannot cite an unrelated Repo")
+    review_history.compare(manifest, draft, rows["code_risks"], citations, error, validation_index=index)
+    pairs = rollout_review.validate(manifest, draft, citations, error)
+    candidates = release_candidates.review(draft, manifest, error)
+    untriaged = [row["id"] for row in candidates if row["status"] == "untriaged"]
+    if untriaged:
+        warnings.append({"code": "candidate_review", "pointer": "/candidate_reviews",
+                         "message": f"有 {len(untriaged)} 筆候選尚未分類，請核對 worklist 的 release_candidates。",
+                         "candidates": untriaged})
     remaining = {
+        **({"rollout": [p["id"] for p in pairs if p["status"] != "compatible"]} if pairs else {}),
+        **({"candidates": [r["id"] for r in candidates if r["status"] == "not-reviewed"]} if candidates else {}),
         "changes": sorted(expected - {row.get("path") for row in rows["coverage"] if isinstance(row, dict)
                                       and isinstance(row.get("path"), str) and row.get("status") == "reviewed"}),
         "parents": sorted(required_parents - {row.get("id") for row in rows["merge_parent_review"] if isinstance(row, dict)
@@ -857,7 +964,17 @@ def check(root, identifier):
                 "errors": [{"code": "authoring.invalid-draft-file", "pointer": "/draft_path", "message": coordination.safe_error(exc)}]}
     import review_readonly
     bounds = review_readonly.known_citation_bounds(context, manifest, draft)
-    return {"request_id": identifier, **diagnostics(draft, manifest, known_bounds=bounds)}
+    result = diagnostics(draft, manifest, known_bounds=bounds)
+    state = session_progress(context, identifier, job)
+    unread = unread_evidence(context, identifier, state)
+    if state.get("pending_update"):
+        result["errors"].append({"code": "update.pending", "pointer": "/pending_update",
+                                 "message": pending_message(state)})
+        result.update(precheck_passed=False, repair_key=coordination.digest(result["errors"]))
+    if any(unread.values()):
+        result["warnings"].append({"code": "evidence.unread", "pointer": "/progress",
+                                   "message": "仍有待讀證據，請確認分頁並清除已讀游標，或明列審查缺口。"})
+    return {"request_id": identifier, "unread_evidence": unread, **result}
 
 
 def status(root, identifier):
@@ -907,7 +1024,7 @@ def status_summary(root, identifier, *, outcome_cursor=None, network_log_cursor=
     result.update(review_paging.cleanup_fields(job, summary=True))
     metrics = job.get("metrics", {})
     result["timings"] = {name: metrics[name] for name in
-                         ("capture_seconds", "read_search_seconds", "draft_update_seconds",
+                         ("capture_seconds", "worktree_scan", "read_search_seconds", "draft_update_seconds",
                           "draft_check_seconds", "draft_check_count", "draft_check_rejected_count",
                           "validation_publish_seconds", "cleanup_seconds") if name in metrics}
     if not report and context.exists() and job["state"] in ("ready", "reviewing", "validating"):
@@ -928,7 +1045,7 @@ def status_summary(root, identifier, *, outcome_cursor=None, network_log_cursor=
             diagnostics_result = {"errors": [result["draft_error"]]}
         else:
             diagnostics_result = diagnostics(draft, manifest)
-        state = read_progress(context, identifier)
+        state = read_progress(context, identifier, required=job.get("progress_required"))
         result["counts"] = {"completed_operations": completed,
                              "worklist_operations": len(operation_ids),
                              "worklist_completed": done_worklist,
@@ -1066,6 +1183,10 @@ def start(args):
               "base": args.base, "head": args.head, "workspace_file": args.workspace_file,
               "auth_scope": args.auth_scope, "refresh": args.refresh,
               "workspace_context": args.workspace_context_json}
+    if args.previous_request_id:
+        inputs["previous_request_id"] = args.previous_request_id
+    if args.no_fsmonitor:
+        inputs["no_fsmonitor"] = True
     fingerprint = coordination.digest(inputs)
     owner = coordination.FileLock(path.with_suffix(".owner.lock"))
     if not owner.acquire(blocking=False):
@@ -1108,7 +1229,12 @@ def start(args):
                 options += ["--workspace-file", args.workspace_file]
             if args.workspace_context_json:
                 options += ["--workspace-context-json", json.dumps(args.workspace_context_json, ensure_ascii=False)]
+            if args.no_fsmonitor:
+                options.append("--no-fsmonitor")
             capture_args = capture.parse_args(options)
+            if args.previous_request_id:
+                previous_job, _ = metadata(root, args.previous_request_id)
+                capture_args._previous_review = review_history.previous(previous_job, repo, verify_receipt(previous_job))
             capture_args._prepared_context = str(context)
             capture_args._prepared_discovery = (repositories, discovery_gaps, repo)
             with coordination.measure_lock_wait() as lock_metrics, git.measure_capture() as capture_metrics:
@@ -1116,7 +1242,7 @@ def start(args):
                     active.check()
                     manifest = capture.build_manifest(capture_args)
                     active.check()
-            update(root, identifier, state="ready", phase="review", selected_repo="entry",
+            update(root, identifier, state="ready", phase="review", selected_repo="entry", progress_required=True,
                    network_activity=manifest["network_activity"],
                    network_log=manifest["network_log"],
                    fixed_identity=fixed_identity(manifest),
@@ -1126,7 +1252,8 @@ def start(args):
                    release_inventory_policy=manifest["release_inventory_policy"],
                    snapshot_receipts={item["id"]: frozen_evidence.receipt_digest(item["validation_receipt"])
                                       for item in manifest["repositories"] if item["status"] == "captured"},
-                   metrics={"capture_seconds": time.perf_counter() - began,
+                   metrics={"worktree_scan": capture_metrics["worktree_scan"],
+                            "capture_seconds": time.perf_counter() - began,
                             "capture_instrumented_seconds": capture_metrics["capture_instrumented_seconds"],
                             "capture_phase_seconds": dict(capture_metrics["phase_seconds"]),
                             "capture_git_commands": capture_metrics["git_commands"],
@@ -1144,6 +1271,7 @@ def start(args):
             return {"schema": "ReleaseReviewStart/v1", "tool": "release-reviewer", "request_id": identifier, "runtime_root": str(root),
                     "state": "ready", "context_dir": str(context), "draft_path": str(context / "review-result-draft.json"),
                     **fixed_identity(manifest),
+                    "release_candidate_count": len(manifest.get("release_candidates", [])),
                     "selected_repo": "entry", "entry_repo": "entry", "repositories": repo_index(manifest),
                     "required_coverage": coordination.read_json(context / "review-worklist.json")["required_coverage"],
                     "required_merge_views": manifest.get("required_merge_views", []),
@@ -1693,6 +1821,9 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                     return input_failure("requests-file and worklist are mutually exclusive")
                 if response_format not in ("legacy", "auto"):
                     return input_failure("invalid response format")
+                state = session_progress(context, identifier, job)
+                if state.get("pending_update") and updates_file is None:
+                    return input_failure(pending_message(state), "update.pending", "/pending_update")
                 if updates_file is not None:
                     try:
                         draft_started = time.perf_counter()
@@ -1857,6 +1988,8 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                                 content_sha256 = hashlib.sha256(raw).hexdigest()
                             artifact = review_runtime.store_view(context, result)
                             manifest["operations"][op_id] = {"fingerprint": fingerprint, "artifact": artifact}
+                            if kind == "search":
+                                manifest["operations"][op_id]["search_id"] = result["search_id"]
                             if kind in ("read", "read-window"):
                                 manifest["operations"][op_id]["read_identity"] = [
                                     result[name] for name in ("repo", "source", "ref", "path")]
@@ -1910,7 +2043,7 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                     result = shared
             if managed_paging:
                 large = len(review_runtime.canonical(result)) + 1024 >= LIMIT
-                state = read_progress(context, identifier) or empty_progress(identifier)
+                state = session_progress(context, identifier, job)
                 artifact = state.get("paging_artifact")
                 if large and result["operations"]:
                     paging = review_paging.load(context, identifier, artifact)
@@ -1948,10 +2081,11 @@ def verify_receipt(job):
     fixed = release_report.static_body(body)
     expected_hash = job["report_static_sha256"]
     if hashlib.sha256(fixed.encode("utf-8")).hexdigest() == expected_hash:
-        return
+        return fixed
     normalized = fixed.replace("\r\n", "\n")
     if hashlib.sha256(normalized.encode("utf-8")).hexdigest() != expected_hash:
         raise ValueError("Published report static content changed; report was not replaced.")
+    return normalized
 
 
 def published_outcome(job):
@@ -2027,12 +2161,17 @@ def finish(root, identifier):
             receipt_anchors(job, frozen)
             if Path(frozen["repo"]) != Path(job["inputs"]["project"]):
                 raise ValueError("Captured entry Repo differs from this request's reviewed Repo.")
+            progress = session_progress(context, identifier, job)
+            if progress.get("pending_update"):
+                raise release_report.DraftValidationError(pending_message(progress), code="update.pending",
+                                                          pointer="/pending_update")
+            unread = unread_evidence(context, identifier, progress)
             update(root, identifier, state="validating", phase="validation")
             with active.activate():
                 release_report._publish_report(context, context / "review-result-draft.json",
                     retain_on_validation_error=True, on_stage=staged, on_published=published,
                     on_review_outcome=reviewed, on_validation_metrics=measured, cleanup_context=False,
-                    verify_manifest=lambda manifest: receipt_anchors(job, manifest))
+                    verify_manifest=lambda manifest: receipt_anchors(job, manifest), unread=unread)
             update(root, identifier, metrics={**job.get("metrics", {}), **validation_metrics,
                                              "validation_publish_seconds": time.perf_counter() - began,
                                              "publish_verification_seconds": validation_metrics.get("validation_seconds", 0.0)})
@@ -2060,6 +2199,7 @@ def finish(root, identifier):
             result = check(root, identifier)
             if not result["errors"]:
                 result["errors"] = [{"code": exc.code, "pointer": exc.pointer, "message": coordination.safe_error(exc)}]
+                result.update(precheck_passed=False, repair_key=coordination.digest(result["errors"]))
             return {**result, "state": "reviewing", "phase": "draft-repair", "terminal": False,
                     "recoverable": True, "context_retained": True}, 3
         except BaseException as exc:
@@ -2142,6 +2282,8 @@ def parser():
     value.add_argument("--prepare-evidence", action="store_true",
                        help="Prepare the frozen evidence catalog and review worklist during start.")
     value.add_argument("--auth-scope", default=os.environ.get("GITLAB_WORKSPACE_AUTH_SCOPE", ""))
+    value.add_argument("--previous-request-id", help="Compare to a verified previous report in this runtime.")
+    value.add_argument("--no-fsmonitor", action="store_true", help="Disable FSMonitor for worktree enumeration only.")
     value.add_argument("--git-timeout", type=float, default=180)
     return value
 

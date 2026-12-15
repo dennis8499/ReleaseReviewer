@@ -31,4 +31,4 @@ python -X utf8 -B scripts/package_release.py --output-dir "<候選套件目錄>"
 
 Windows CI 使用 Python 3.10 與 3.14 驗證。實際模型的判斷品質以固定來源盲測及獨立評分核對。[模型評分](docs/review-reliability.md)
 
-[版本紀錄](CHANGELOG.md) · [發版證據](docs/releases/)
+[v0.14.0 版本說明](docs/releases/v0.14.0.md) · [版本紀錄](CHANGELOG.md) · [發版證據](docs/releases/)

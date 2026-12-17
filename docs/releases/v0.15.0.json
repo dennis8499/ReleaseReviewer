@@ -1,0 +1,9 @@
+{
+  "candidate": "6791230cb67b6f4dadd34e0234d92496254b8d10",
+  "dependencies": {},
+  "previousTag": "v0.14.0",
+  "repository": "ReleaseReviewer",
+  "runId": "20261217T041351Z-d1870117",
+  "schema": "workspace-release/v1",
+  "targetVersion": "0.15.0"
+}

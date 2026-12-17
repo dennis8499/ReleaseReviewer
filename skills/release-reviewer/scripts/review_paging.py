@@ -8,6 +8,7 @@ import review_runtime
 
 
 SCHEMA = "ReleaseReviewPaging/v1"
+RECEIPT_POLICY = "received-pages/v1"
 LIMIT = 24 * 1024
 PAGE_LIMIT = LIMIT - 2048
 
@@ -209,13 +210,46 @@ def resume_update(context, identifier, current, staged):
     return review_runtime.store_view(context, merged)
 
 
-def seed(context, state, outcome):
+def seed(context, state, outcome, *, grouped=False):
     pages = []
+    index = []
+    size = 0
+    count = 0
+    def flush():
+        nonlocal size, count
+        if index:
+            pages.append(request(review_runtime.store_view(context, {"read_index": index}), ""))
+            index.clear()
+            size = count = 0
+
     for row in outcome["operations"]:
         artifact = row["artifact"]
         if isinstance(row["result"], dict) and "content_id" in row["result"]:
+            if grouped:
+                # Consecutive reads share the source triple. Keep every path, operation,
+                # artifact and body reference in order. Charge only incremental JSON bytes.
+                result = row["result"]
+                source = {name: result[name] for name in ("repo", "source", "ref")}
+                item = {"operation_id": row["id"], "artifact": artifact,
+                        **{name: value for name, value in result.items() if name not in source}}
+                same_source = index and all(index[-1][k] == v for k, v in source.items())
+                group = {**source, "reads": [item]}
+                addition = len(review_runtime.canonical(item if same_source else group)) + 1
+                if count >= 100 or size + addition > PAGE_LIMIT - 1024:
+                    flush()
+                    same_source = False
+                    addition = len(review_runtime.canonical(group)) + 1
+                if same_source:
+                    index[-1]["reads"].append(item)
+                else:
+                    index.append(group)
+                size += addition
+                count += 1
+                continue
             artifact = review_runtime.store_view(context, row["result"])
+        flush()
         pages.append(request(artifact, "", operation_id=row["id"]))
+    flush()
     for identifier, content in outcome.get("contents", {}).items():
         artifact = review_runtime.store_view(context, {"content_id": identifier, **content})
         pages.append(request(artifact, ""))
@@ -264,25 +298,32 @@ def _next(page, result, value):
                     **{key: value for key, value in link.items() if key != "op"}) for link in links]
 
 
-def view(context, identifier, state, reader, offset=0):
+def view(context, identifier, state, reader, offset=0, *, _following=None):
     pending = state["pending"]
     if not 0 <= offset <= len(pending):
         raise ValueError("Paging offset exceeds the current checkpoint.")
     response = {"schema": "ReleaseReviewPagingBatch/v1", "request_id": identifier, "results": [],
                 "paging_acknowledgements": [], "pending_count": len(pending),
                 "next_index": offset if offset < len(pending) else None}
+    # Read-only views do not alter the ledger. Bind a compact proof to the immutable
+    # queue and the actual returned content, not to the list of outstanding IDs.
+    binding = coordination.digest(state)
+    response["paging_receipt"] = {"queue": binding, "offset": offset, "count": 0, "sha256": "0" * 64}
     cache = {}
     for index in range(offset, min(offset + 100, len(pending))):
         page = pending[index]
         try:
-            result, _ = _read(context, reader, page, cache)
+            result, value = _read(context, reader, page, cache)
         except (IndexError, KeyError, TypeError, ValueError) as exc:
-            response["error"] = coordination.safe_error(exc)[:512]
+            message = coordination.safe_error(exc)[:512]
+            if len(review_runtime.canonical({**response, "error": message})) + 2 <= LIMIT:
+                response["error"] = message
             break
         row = {"id": page["id"], "result": result}
         if "operation_id" in page:
             row["operation_id"] = page["operation_id"]
         candidate = {**response, "results": [*response["results"], row],
+                     "paging_receipt": {**response["paging_receipt"], "count": len(response["results"]) + 1},
                      "paging_acknowledgements": [*response["paging_acknowledgements"], page["id"]],
                      "next_index": index + 1 if index + 1 < len(pending) else None}
         if len(review_runtime.canonical(candidate)) + 2 > LIMIT:
@@ -290,7 +331,38 @@ def view(context, identifier, state, reader, offset=0):
                 response["error"] = "Evidence page and controls exceed the response limit."
             break
         response = candidate
+        if _following is not None:
+            _following.extend(_next(page, result, value))
+    if response["results"]:
+        response["paging_receipt"]["sha256"] = coordination.digest(
+            [identifier, binding, offset, response["results"]])
+    else:
+        response.pop("paging_receipt")
     return response
+
+
+def confirm(context, identifier, state, reader, document, *, strict):
+    """Reconstruct each received response. Never advance from pending IDs alone."""
+    supplied = document.get("paging_acknowledgements")
+    receipts = document.get("paging_receipts")
+    if not strict and receipts is None:
+        return acknowledge(context, state, supplied, reader)
+    if not isinstance(receipts, list) or not 1 <= len(receipts) <= 100:
+        raise ValueError("/paging_receipts must contain receipts from viewed batches.")
+    ids, following = [], []
+    for receipt in receipts:
+        if (not isinstance(receipt, dict) or type(receipt.get("offset")) is not int
+                or type(receipt.get("count")) is not int or not 1 <= receipt["count"] <= 100 - len(ids)):
+            raise ValueError("/paging_receipts invalid batch or more than 100 pages.")
+        batch = view(context, identifier, state, reader, receipt["offset"], _following=following)
+        if batch.get("paging_receipt") != receipt:
+            raise ValueError("/paging_receipts returned content or queue differs. Read the latest paging_requests_file.")
+        ids.extend(batch["paging_acknowledgements"])
+    if "paging_acknowledgements" in document and supplied != ids:
+        raise ValueError("/paging_acknowledgements must match the returned batches exactly.")
+    if len(ids) != len(set(ids)):
+        raise ValueError("/paging_receipts must not overlap.")
+    return _advance(context, state, ids, following)
 
 
 def acknowledge(context, state, identifiers, reader):
@@ -306,6 +378,10 @@ def acknowledge(context, state, identifiers, reader):
         page = pending[key]
         result, value = _read(context, reader, page, cache)
         following.extend(_next(page, result, value))
+    return _advance(context, state, identifiers, following)
+
+
+def _advance(context, state, identifiers, following):
     acknowledged = set(identifiers)
     state["acknowledged"].extend(identifiers)
     state["pending"] = [page for page in state["pending"] if page["id"] not in acknowledged]

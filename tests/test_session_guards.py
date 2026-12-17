@@ -112,7 +112,8 @@ class SessionGuardTests(RepoTest):
         state["paging_artifact"] = store(ctx, queue)
         flow.coordination.atomic(flow.progress_path(ctx), state)
         # A later parent replacement may make an earlier pointer disappear.
-        up = self.edit(ctx, key, paging_acknowledgements=[one["id"]],
+        receipt = pages.view(ctx, key, queue, flow.artifact_view)["paging_receipt"]
+        up = self.edit(ctx, key, paging_receipts=[receipt],
                        draft_updates=[{"pointer": "/summary", "value": "updated"},
                                       {"pointer": "/coverage/00/status", "value": "reviewed"},
                                       {"pointer": "/coverage/0", "value": {}},
@@ -163,11 +164,12 @@ class SessionGuardTests(RepoTest):
                 self.assertTrue(flow.step(root, key, [], updates_file=up)["draft_update"]["replayed"])
         flow.cancel(root, key)
 
-    def test_managed_pages_prevent_complete_but_not_honest_incomplete(self):
+    def test_legacy_managed_pages_prevent_complete_but_not_honest_incomplete(self):
         write(self.repo, "src/long.py", "row = 42\n" * 2700)
         git(self.repo, "add", ".")
         git(self.repo, "commit", "-m", "large file")
-        root, key, ctx, manifest, draft = self.prepare()
+        with patch.object(flow.review_paging, "RECEIPT_POLICY", None):
+            root, key, ctx, manifest, draft = self.prepare()
         st = flow.step(root, key, worklist=ctx / "review-worklist.json", response_format="auto", managed_paging=True)
         self.assertGreater(st["paging"]["pending_count"], 0)
         check = flow.check(root, key)

@@ -40,4 +40,4 @@ python -X utf8 -B "<skill>/scripts/review_session.py" finish --runtime-root "<ru
 
 依 `check` 的摘要、關聯提醒與剩餘覆蓋在同一快照[修稿](references/fast-session.md#修稿)，由 `finish` 驗證證據並發布。以 `status --summary`（舊 helper 用 `status`）核對發布收據。如有 `outcome_paged`，先[讀完發布結果](references/fast-session.md#發布結果分頁)。回覆靜態完整性、阻擋、缺口、Checklist 項數及入口 Repo 的報告連結。[報告格式](references/report-style.md)
 
-中斷更新須重送原檔。宣告完整前處理待讀分頁及游標。必要缺口未排除時，可明列缺口發布「檢查未完成」報告。重試、取消或清理見 [Session 操作](references/session-details.md#check-finish-and-cancel)。
+中斷更新須重送原檔。依 `check.next_action` 讀完可取得的證據，再修稿及交付。確實受阻時按[續讀與受阻處理](references/fast-session.md#唯讀恢復)記錄範圍、原因與嘗試，才可帶缺口發布「檢查未完成」。重試、取消或清理見 [Session 操作](references/session-details.md#check-finish-and-cancel)。

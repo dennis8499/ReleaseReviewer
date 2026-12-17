@@ -63,7 +63,7 @@ def read_paging_fixture(invoke, context, common, response, round_number, revisio
     else:
         observed, parts, calls = set(), {}, 0
         while paging["pending_count"]:
-            confirmations, offset = [], 0
+            confirmations, receipts, offset = [], [], 0
             while offset is not None:
                 batch = invoke(f"view-{round_number}-{calls}", ["view", *common, "--requests-file",
                                paging["paging_requests_file"], "--offset", str(offset)])
@@ -72,6 +72,8 @@ def read_paging_fixture(invoke, context, common, response, round_number, revisio
                 if not batch["paging_acknowledgements"]:
                     raise ValueError("Paging fixture did not return a confirmable page.")
                 confirmations.extend(batch["paging_acknowledgements"])
+                if "paging_receipt" in batch:
+                    receipts.append(batch["paging_receipt"])
                 for row in batch["results"]:
                     page = row["result"]
                     value = page.get("value")
@@ -84,7 +86,8 @@ def read_paging_fixture(invoke, context, common, response, round_number, revisio
             updates = context / "benchmark-paging-update.json"
             updates.write_text(json.dumps({"schema": "ReleaseReviewUpdates/v1", "request_id": common[-1],
                                            "expected_revision": revision, "update_id": f"paging-{revision}",
-                                           "paging_acknowledgements": confirmations}), encoding="utf-8")
+                                           "paging_acknowledgements": confirmations,
+                                           **({"paging_receipts": receipts} if receipts else {})}), encoding="utf-8")
             saved = invoke(f"confirm-{revision}", ["step", *common, "--updates-file", updates,
                            "--response-format", "auto"], context)
             if (saved["draft_update"]["revision"] != revision + 1 or

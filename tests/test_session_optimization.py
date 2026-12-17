@@ -462,7 +462,7 @@ class SessionOptimizationTests(RepoTest):
                     text_pieces[page["string_offset"]] = page["text"]
             document = {"schema": "ReleaseReviewUpdates/v1", "request_id": identifier,
                         "expected_revision": revision, "update_id": "page-" + str(revision),
-                        "paging_acknowledgements": acknowledgements}
+                        "paging_acknowledgements": acknowledgements, "paging_receipts": [batch["paging_receipt"]]}
             update_file.write_text(json.dumps(document), encoding="utf-8")
             saved = flow.step(root, identifier, [], updates_file=update_file, managed_paging=True)
             self.assertTrue(saved["draft_update"]["applied"])

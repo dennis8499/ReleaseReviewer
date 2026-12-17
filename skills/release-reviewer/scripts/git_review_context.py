@@ -25,6 +25,7 @@ import resource_rules
 import release_candidates
 import frozen_evidence
 import review_runtime
+import review_paging
 import merge_parent_coverage
 import coverage_policy
 
@@ -354,6 +355,7 @@ def _build_manifest(args: argparse.Namespace) -> dict:
             "context_dir": str(session), "git_timeout": timeout,
             "snapshot_policy": frozen_evidence.POLICY,
             "scope_policy": review_worklist.SCOPE_POLICY,
+            "evidence_policy": review_paging.RECEIPT_POLICY,
             "line_policy": evidence.GIT_LINES,
             "validation_policy": frozen_evidence.RECEIPT_POLICY,
             "capture_completed_at": datetime.now(timezone.utc).isoformat(),

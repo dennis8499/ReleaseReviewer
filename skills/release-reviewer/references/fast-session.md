@@ -6,6 +6,10 @@ Workbench 複製的新審查提示會帶一個新的 `request_id`。沿用它重
 
 ## 批次證據操作
 
+PowerShell 用 `Get-Content -Raw -Encoding UTF8 -LiteralPath $file` 讀取文件。查詢 artifact 根節點時省略 `--pointer`。部分 Windows PowerShell 版本會移除傳給 Python 的空字串。
+
+大型任務先讀固定差異與 `required_coverage`，按功能鏈串起變更行、舊版、最終來源、必要父版本和跨庫使用端。支援 `worklist_slices` 時可在 `step --worklist` 加 `--worklist-offset 0 --worklist-limit 12 --response-format auto`。每批先處理待讀頁並保存判斷，再以 `worklist_progress.next_offset` 續讀同一清單，直到值為 null。切片保留原操作 ID。`complete` 只說明本批操作已執行。搭配 `status --summary` 的 `counts.worklist_remaining` 及草稿剩餘項對帳。已保存在 artifact 的結果可沿原 ID 取用。
+
 一次 shell 呼叫先寫 UTF-8 JSON 陣列，再執行 step。即使只有一筆操作也保留 `[]`：
 
 ```powershell
@@ -52,13 +56,15 @@ python -X utf8 -B $script step --runtime-root $runtime --request-id $requestId -
 同一批 `step --response-format auto` 的證據有 `paging` 時，以管理式佇列為續讀入口。中斷後先從 `status --summary` 取得目前的佇列與 revision。
 
 1. 把 `paging.paging_requests_file` 交給唯讀 `view --requests-file`。從 offset 0 讀取，`next_index` 只用於回傳它的同一份檔案。
-2. 將已讀的 ID 寫入 `ReleaseReviewUpdates/v1` 頂層 `paging_acknowledgements`，每次最多 100 筆，可同時保存草稿判斷。保留更新檔直到收到 `step --updates-file ... --response-format auto` 的回應。更新回應遺失時以原 update ID 重送同一份更新檔。
+2. `evidence_policy=received-pages/v1` 時，實讀後把回應中的 `paging_receipt` 物件原樣放入更新檔頂層 `paging_receipts` 陣列。可合併同一佇列中不重疊批次，合計最多 100 頁。`read_index` 每組保留 `repo/source/ref`，逐項核對 `reads` 的操作、路徑及 artifact，以 `content_id` 對到共用正文。禁止將待讀 ID 清單當作已讀證據。舊工作階段依回傳的 `paging_acknowledgements` 確認已讀頁面。更新回應遺失時以原 update ID 重送同一份更新檔。
 3. 更新成功後，以回傳的最新續頁檔從 offset 0 接續。待讀數歸零即讀完該佇列。頁面確認記錄已讀進度，審查判斷填在草稿。
 
 ```powershell
 python -X utf8 -B $script view --runtime-root $runtime --request-id $requestId --requests-file $pagingFile
 python -X utf8 -B $script step --runtime-root $runtime --request-id $requestId --updates-file $updatesFile --response-format auto
 ```
+
+確認前先檢查回應含有 `results`，保留完整收據。例如已將實讀的 JSON 回應存為 `$batch` 並準備好更新物件 `$update` 時，用 `$update['paging_receipts'] = @($batch.paging_receipt)`，再用 `ConvertTo-Json -Depth 100` 保存。收據只核對內容傳遞。仍須逐項判斷並引用固定證據。
 
 沒有 `paging` 的 artifact 依回應的游標續讀。支援 `features.read_only_batch_view` 時，把最多 100 筆續讀放進同一 UTF-8 JSON 陣列，每筆保留自己的 `id`、pointer 與游標。
 
@@ -82,7 +88,17 @@ python -X utf8 -B $script view --runtime-root $runtime --request-id $requestId -
 
 摘要的 `continue` 先從起點取得未回傳的第一頁。第一頁若另有大型欄位的 `continue`、`fields_continue` 或後續 `next_page`，分別讀取每個游標，直到涵蓋內容與所有兄弟項目。`view` 和 `status --summary` 是唯讀查詢，不跑 Git、不寫 artifact 或 manifest。舊 helper 沒宣告的功能不要使用；依 `capabilities.features` 逐項選用，新舊 helper 不相容時保留原 request 並回報具體欄位。
 
+### 交付前的判斷
+
+以 `check.next_action` 選下一步。`precheck_passed` 只代表結構檢查。依序處理中斷更新、未讀證據、草稿錯誤及剩餘判斷。`ready_for_finish=true` 時才執行完整驗證。已確認的 P1 仍要繼續查其餘範圍。
+
+- `continue-reading` 時讀完可取得的頁面。修正錯誤參數並重試原請求，必要時從 `readable_offset` 或 `readable_cursor` 接續。中斷的固定工作清單可依 `status --summary` 的 `worklist_next_offset` 回到首筆未執行操作。自訂游標完成後用 `progress.unread_cursor=null` 清除。待讀頁數多、已有阻擋或想縮短回應都不構成受阻。
+- 確實無法取得必要證據，將對應覆蓋標為 `not-reviewed` 並列出影響。尚有待讀頁或游標時，將本輪 `check` 的 `reading_key` 和實際情況一起寫入 `progress.read_obstruction`，例如 `{"reading_key":"<本輪摘要>","scope":"必要父版本與涉及路徑","reason":"缺少固定來源","attempt":"重讀原請求並核對來源後仍不可用"}`。重跑 `check`。仍有可讀頁時必須續讀。佇列或游標變動後重新核對原因，解除時將此欄設為 null。
+- `publish-incomplete` 時依未完成範圍發布，保留已證實的阻擋與缺口。完整性以 `finish` 的發布收據為準。
+
 ## 修稿
+
+支援 `saved_citations` 時，將 `{"id":"cite-service","op":"cite","read_id":"service-window","line_start":7,"line_end":8}` 放入下一輪 step 陣列。可直接使用回傳的 `evidence`，行號必須在已讀範圍內。省略兩端時引用該讀取的全部行段。核對 `diff_root_candidates` 和 `merge_parent_ids` 的實際關係，再說明因果。用 `repair_groups` 一次處理同類錯誤，依 `max_line_end`、`required_parent_ids` 及 JSON pointer 局部修稿。
 
 從有實際行段的 `read-window` 或指定範圍的 `read` 結果取草稿的 `evidence`。使用完整 `ref` 和實際回傳的行號，可縮至支持判斷的最短行段。
 

@@ -7,7 +7,7 @@
 - `status --summary` 的 `review_progress.pending_update` 為真時，保留原始更新檔。用同一 `request_id`、`update_id`、原始修訂號與相同內容重送 `step --updates-file`。可用 `status`、`view` 查看進度，放棄工作用 `cancel`。更新尚未復原前，`check` 與 `finish` 都會回傳 3，保留快照。
 - 重送時工具依原順序套用尚未寫入的修改。若草稿已更新，會接續保存進度。遇到草稿衝突時，先另存人工修改，再還原更新前或完整更新後的草稿並重送原更新檔。確認修訂號增加後，再套回人工修改。
 - `check` 的 `unread_evidence.pending_pages` 與 `has_cursor` 分開表示受管理的待讀頁與審查者保存的游標。按[續讀流程](fast-session.md)實讀後送出頁面確認，完成自訂續讀時清除 `progress.unread_cursor`。預檢只檢查結構，完整性由 `finish` 依固定證據判定。
-- 完整草稿還有待讀證據時，`finish` 回傳 3。確實有必要範圍未查完時，把對應覆蓋列填成 `not-reviewed` 並說明原因。可發布「檢查未完成」報告，報告保留待讀數量及已確認的阻擋。人工 Checklist 的待確認項目獨立計算。讀完發布收據時的分頁與待讀原始證據分開。
+- 可讀證據未讀完時先接續原請求。新工作階段即使填了 `not-reviewed` 也須先續讀。確實受阻時依[交付前的判斷](fast-session.md#交付前的判斷)說明原因、嘗試與範圍，未完成報告保留待讀數量及已確認的阻擋。人工 Checklist 的待確認項目獨立計算。發布收據的分頁與待讀原始證據分開。
 - 若 Git 初次工作樹掃描很慢，可在 `start` 加 `--no-fsmonitor`。此選項只影響本次兩次工作樹指紋檢查的索引列舉，不改使用者或 Repo 設定。時間見 `metrics.worktree_scan`。
 
 ## 候選與人工清單

@@ -966,7 +966,12 @@ def _publish_report(context, draft_path, *, retain_on_validation_error, on_stage
                 result["unread_evidence"] = unread
             if unread and any(unread.values()):
                 detail = f"尚有 {unread['pending_pages']} 筆待讀分頁" + ("及未讀游標" if unread["has_cursor"] else "") + "。"
-                if result["review_complete"]:
+                if unread.get("obstruction"):
+                    blocked = unread["obstruction"]
+                    detail += f"受阻範圍為 {blocked['scope']}。原因為 {blocked['reason']}。已嘗試 {blocked['attempt']}。"
+                    result.update(review_complete=False, status="檢查未完成",
+                                  release_assessment="blocked" if result["blocker_count"] else "incomplete")
+                elif result["review_complete"]:
                     raise DraftValidationError(detail + "請先讀完並確認，或將未完成的審查項目列明缺口。",
                                                code="evidence.unread", pointer="/progress")
                 result["context_gaps"].append(detail)

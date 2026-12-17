@@ -167,6 +167,50 @@ def unread_evidence(context, identifier, state):
             "has_cursor": bool(state["progress"].get("unread_cursor"))}
 
 
+def readable_cursor(context, cursor):
+    """Retry saved native continuations. Opaque external cursors require a reviewer explanation."""
+    todo = [cursor]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, list):
+            todo.extend(reversed(item))
+        elif isinstance(item, dict):
+            todo.extend(reversed(item.values()))
+            if not isinstance(item.get("artifact"), str) or item.get("op", "view") != "view":
+                continue
+            args = {k: item[k] for k in ("artifact", "pointer", "offset", "page_size", "string_offset") if k in item}
+            try:
+                artifact_view(context, **args)
+            except (OSError, KeyError, IndexError, TypeError, ValueError):
+                continue
+            return args
+
+
+def reading_gate(context, identifier, job, state, unread):
+    """Keep a documented obstruction tied to exactly the outstanding evidence."""
+    if not any(unread.values()) or job.get("evidence_policy") != review_paging.RECEIPT_POLICY:
+        return {}
+    progress = state["progress"]
+    key = coordination.digest([identifier, state.get("paging_artifact"), progress.get("unread_cursor")])
+    decision = {"reading_key": key, "next_action": "continue-reading"}
+    obstruction = progress.get("read_obstruction")
+    if not obstruction or obstruction["reading_key"] != key:
+        return decision
+    # A general limitation or a stale cursor must not excuse any readable managed page.
+    if unread["pending_pages"]:
+        queue = review_paging.load(context, identifier, state["paging_artifact"])
+        for offset in range(len(queue["pending"])):
+            page = review_paging.view(context, identifier, queue, artifact_view, offset)
+            if page["results"]:
+                return {**decision, "readable_offset": offset}
+    if unread["has_cursor"]:
+        cursor = readable_cursor(context, progress["unread_cursor"])
+        if cursor:
+            return {**decision, "readable_cursor": cursor}
+    return {"reading_key": key, "next_action": "publish-incomplete",
+            "read_obstruction": obstruction}
+
+
 def pending_message(state):
     return f"草稿更新 {state['pending_update']['update_id']} 尚未完成，請以原更新檔重送 step --updates-file。"
 
@@ -174,10 +218,16 @@ def pending_message(state):
 def validate_progress_update(current, update):
     if not isinstance(update, dict):
         raise ValueError("/progress must be an object.")
-    allowed = {"read_evidence_ids", "unread_cursor", "excluded_questions", "next_action"}
+    allowed = {"read_evidence_ids", "unread_cursor", "excluded_questions", "next_action", "read_obstruction"}
     if update.keys() - allowed:
-        raise ValueError("/progress contains an unknown field; use read_evidence_ids, unread_cursor, excluded_questions, or next_action.")
+        raise ValueError("/progress contains an unknown field; use read_evidence_ids, unread_cursor, excluded_questions, next_action or read_obstruction.")
     result = {**current, **update}
+    obstruction = result.get("read_obstruction")
+    if obstruction is not None and (
+            not isinstance(obstruction, dict) or set(obstruction) != {"reading_key", "scope", "reason", "attempt"}
+            or not all(isinstance(value, str) and value.strip() and len(value) <= 512 for value in obstruction.values())
+            or not coordination.DIGEST.fullmatch(obstruction["reading_key"])):
+        raise ValueError("/progress/read_obstruction requires the current reading_key, scope, reason and attempt.")
     for name in ("read_evidence_ids", "excluded_questions"):
         values = result.get(name)
         if (not isinstance(values, list) or len(values) > 5000
@@ -304,7 +354,7 @@ def _prepare_draft(draft, patches, pending):
     return draft, {"before_draft_sha256": before, "draft_sha256": after}
 
 
-def apply_updates_file(context, identifier, updates_file):
+def apply_updates_file(context, identifier, updates_file, *, strict=False):
     """Atomically checkpoint explicit draft edits and semantic-review progress."""
     with review_runtime.writer(context):
         try:
@@ -319,7 +369,7 @@ def apply_updates_file(context, identifier, updates_file):
         if not isinstance(document, dict) or document.get("schema") != UPDATES_SCHEMA:
             raise ValueError("/schema must be ReleaseReviewUpdates/v1.")
         allowed = {"schema", "request_id", "expected_revision", "update_id", "draft_updates", "progress",
-                   "paging_acknowledgements"}
+                   "paging_acknowledgements", "paging_receipts"}
         if document.keys() - allowed:
             raise ValueError("/updates_file contains unknown fields: " + ", ".join(sorted(document.keys() - allowed)))
         if document.get("request_id") != identifier:
@@ -361,9 +411,9 @@ def apply_updates_file(context, identifier, updates_file):
         if pending:
             paging_artifact = review_paging.resume_update(context, identifier, paging_artifact,
                                                          pending.get("paging_artifact"))
-        elif "paging_acknowledgements" in document:
+        elif "paging_acknowledgements" in document or "paging_receipts" in document:
             paging = review_paging.load(context, identifier, paging_artifact)
-            paging_artifact = review_paging.acknowledge(context, paging, document["paging_acknowledgements"], artifact_view)
+            paging_artifact = review_paging.confirm(context, identifier, paging, artifact_view, document, strict=strict)
         if not pending:
             state["pending_update"] = {"update_id": update_id, "digest": update_digest,
                                         "draft_updates": patches, "progress": progress,
@@ -461,6 +511,9 @@ def receipt_anchors(job, manifest, *, worklist=None):
         return None  # Sessions created by older versions always fully validate.
     if policy != frozen_evidence.RECEIPT_POLICY:
         raise ValueError("Unsupported snapshot validation policy.")
+    if (job.get("evidence_policy") != manifest.get("evidence_policy")
+            or job.get("evidence_policy") not in (None, review_paging.RECEIPT_POLICY)):
+        raise ValueError("Evidence reading policy differs from this request.")
     if job.get("risk_causality_policy") != manifest.get("risk_causality_policy"):
         raise ValueError("Risk causality policy differs from this request.")
     if job.get("risk_baseline_policy") != manifest.get("risk_baseline_policy"):
@@ -590,7 +643,8 @@ def diagnostics(draft, manifest, *, known_bounds=None):
             if valid and last is not None and known_bounds is not None:
                 total = known_bounds.get((repo, source, reference, path))
                 if total is not None and last > total:
-                    error("evidence_lines", at + "/line_end", f"line_end exceeds saved read metadata: {total} lines")
+                    error("evidence_lines", at + "/line_end", f"line_end exceeds saved read metadata: {total} lines",
+                          max_line_end=total)
                     valid = False
             if valid:
                 checked.append(item)
@@ -634,7 +688,11 @@ def diagnostics(draft, manifest, *, known_bounds=None):
         if (not isinstance(identifiers, list) or not identifiers
                 or any(not isinstance(value, str) or value not in roots for value in identifiers)
                 or len(identifiers) != len(set(value for value in identifiers if isinstance(value, str)))):
-            error("diff_roots", pointer + "/diff_roots", "extensions need unique captured Diff root IDs")
+            items = row.get("evidence")
+            valid_items = [item for item in items if isinstance(item, dict)
+                           and all(isinstance(item.get(k), str) for k in ("repo", "path", "ref"))] if isinstance(items, list) else []
+            error("diff_roots", pointer + "/diff_roots", "extensions need unique captured Diff root IDs",
+                  diff_root_candidates=review_worklist.risk_root_candidates(manifest, valid_items))
         if not nonempty(row.get("diff_reason")):
             error("diff_reason", pointer + "/diff_reason", "describe the causal relation to the captured Diff")
     coverage = review_worklist.expected_coverage(manifest)
@@ -770,7 +828,8 @@ def diagnostics(draft, manifest, *, known_bounds=None):
             continue
         parent_id = row.get("id")
         if not isinstance(parent_id, str) or parent_id not in required_parents or parent_id in seen_parents:
-            error("parent_id", at + "/id", "unknown required merge parent ID")
+            error("parent_id", at + "/id", "unknown or duplicate required merge parent ID",
+                  required_parent_ids=sorted(required_parents - seen_parents))
             view = None
         else:
             seen_parents.add(parent_id)
@@ -949,7 +1008,8 @@ def check(root, identifier):
                 "state": job["state"], "publication_complete": job["state"] == "published", "draft_check": "not-applicable-published",
                 "evidence_verified": False, "git_commands": 0,
                 "evidence_validation": "previous-published-validation", "precheck_passed": True,
-                "check_passed": outcome["review_complete"] is True,
+                 "check_passed": outcome["review_complete"] is True, "ready_for_finish": False,
+                 "next_action": "inspect-publication",
                 "errors": [], "review_outcome": outcome, **outcome_fields(outcome)}
     if job["state"] not in ("ready", "reviewing"):
         raise ValueError("Session is not ready for draft checks.")
@@ -961,6 +1021,7 @@ def check(root, identifier):
         return {"schema": "ReleaseReviewDraftDiagnostics/v1", "request_id": identifier,
                 "state": job["state"], "terminal": False, "recoverable": True, "context_retained": True,
                 "evidence_verified": False, "git_commands": 0, "evidence_validation": "deferred-to-finish", "precheck_passed": False,
+                "ready_for_finish": False, "next_action": "repair-draft",
                 "errors": [{"code": "authoring.invalid-draft-file", "pointer": "/draft_path", "message": coordination.safe_error(exc)}]}
     import review_readonly
     bounds = review_readonly.known_citation_bounds(context, manifest, draft)
@@ -971,10 +1032,21 @@ def check(root, identifier):
         result["errors"].append({"code": "update.pending", "pointer": "/pending_update",
                                  "message": pending_message(state)})
         result.update(precheck_passed=False, repair_key=coordination.digest(result["errors"]))
+    gate = reading_gate(context, identifier, job, state, unread)
     if any(unread.values()):
         result["warnings"].append({"code": "evidence.unread", "pointer": "/progress",
-                                   "message": "仍有待讀證據，請確認分頁並清除已讀游標，或明列審查缺口。"})
-    return {"request_id": identifier, "unread_evidence": unread, **result}
+                                   "message": "先續讀可取得的證據。確實受阻時記錄範圍、原因及已嘗試的處理。"})
+    action = ("resume-update" if state.get("pending_update") else
+              "continue-reading" if gate.get("next_action") == "continue-reading" else
+              "repair-draft" if result["errors"] else
+              "review-remaining" if result["summary_is_default"] and any(result["remaining"].values()) else
+              gate.get("next_action", "finish"))
+    groups = {}
+    for error in result["errors"]:
+        groups.setdefault(error["code"], []).append(error["pointer"])
+    return {"request_id": identifier, "unread_evidence": unread, **result, **gate,
+            "next_action": action, "ready_for_finish": action in ("finish", "publish-incomplete"),
+            "repair_groups": {key: items for key, items in groups.items() if len(items) > 1}}
 
 
 def status(root, identifier):
@@ -1032,8 +1104,9 @@ def status_summary(root, identifier, *, outcome_cursor=None, network_log_cursor=
         raw_worklist = review_worklist.worklist_bytes(manifest)
         receipt_anchors(job, manifest, worklist=raw_worklist)
         worklist = json.loads(raw_worklist)
-        operation_ids = {_worklist_operation(request)["id"]
-                         for request in worklist.get("requests", []) if isinstance(request, dict)}
+        ordered_ids = [_worklist_operation(request)["id"]
+                       for request in worklist.get("requests", []) if isinstance(request, dict)]
+        operation_ids = set(ordered_ids)
         checkpoints = manifest.get("operations", {})
         completed = len(checkpoints)
         done_worklist = len(operation_ids.intersection(checkpoints))
@@ -1069,6 +1142,14 @@ def status_summary(root, identifier, *, outcome_cursor=None, network_log_cursor=
             if state.get("paging_artifact"):
                 artifact = state["paging_artifact"]
                 result["paging"] = review_paging.description(context, artifact, review_paging.load(context, identifier, artifact))
+            if job.get("evidence_policy"):
+                result["evidence_policy"] = job["evidence_policy"]
+                result["worklist_next_offset"] = next(
+                    (i for i, key in enumerate(ordered_ids) if key not in checkpoints), None)
+                result["next_action"] = ("resume-update" if state.get("pending_update") else "continue-reading"
+                    if result.get("paging", {}).get("pending_count") or saved_progress.get("unread_cursor") else "check")
+                if saved_progress.get("read_obstruction") and not state.get("pending_update"):
+                    result["next_action"] = "check"
         else:
             result["review_progress"] = None
         result["draft_remaining"] = {name: len(values) if isinstance(values, list) else None
@@ -1247,6 +1328,7 @@ def start(args):
                    network_log=manifest["network_log"],
                    fixed_identity=fixed_identity(manifest),
                    scope_digest=review_worklist.scope_digest(manifest),
+                   evidence_policy=manifest["evidence_policy"],
                    risk_causality_policy=manifest["risk_causality_policy"],
                    risk_baseline_policy=manifest["risk_baseline_policy"],
                    release_inventory_policy=manifest["release_inventory_policy"],
@@ -1269,6 +1351,7 @@ def start(args):
                             "agent_tool_round_trips": None, "model_tokens": None})
             summary = capture.capture_summary_v2(manifest)
             return {"schema": "ReleaseReviewStart/v1", "tool": "release-reviewer", "request_id": identifier, "runtime_root": str(root),
+                    "evidence_policy": manifest["evidence_policy"],
                     "state": "ready", "context_dir": str(context), "draft_path": str(context / "review-result-draft.json"),
                     **fixed_identity(manifest),
                     "release_candidate_count": len(manifest.get("release_candidates", [])),
@@ -1278,7 +1361,7 @@ def start(args):
                     "release_inventory_policy": manifest["release_inventory_policy"],
                     "workspace_instructions": manifest.get("workspace_instructions", []),
                     "network_activity": manifest["network_activity"], "network_log": manifest["network_log"],
-                    "files": summary["files"], "step": {"operations": ["read", "read-window", "search", "list", "instructions", "patch", "view"],
+                    "files": summary["files"], "step": {"operations": ["read", "read-window", "search", "list", "instructions", "patch", "view", "cite"],
                     "requests_file": "UTF-8 JSON array, each operation needs unique id and op"}}
         except BaseException as exc:
             failure_metrics = {"capture_seconds": time.perf_counter() - began,
@@ -1613,7 +1696,9 @@ def compact(value, context, *, force=False):
     summary = {"schema": "ReleaseReviewEvidenceSummary/v1", "artifact": artifact,
             "evidence_complete": True, "view_complete": False,
             **{key: value[key] for key in ("request_id", "runtime_root", "context_dir", "draft_path", "state", "complete",
-                                          "next_index", "error", "precheck_passed", "repair_key", "repair_stalled")
+                                          "next_index", "error", "precheck_passed", "repair_key", "repair_stalled",
+                                          "ready_for_finish", "next_action", "unread_evidence", "reading_key",
+                                          "readable_offset", "evidence_policy", "worklist_progress")
                if key in value},
             "fields": list(value)[:48], "continue": next_request}
     if isinstance(value, dict) and len(value) > len(summary["fields"]):
@@ -1621,6 +1706,13 @@ def compact(value, context, *, force=False):
                                       "offset": len(summary["fields"]), "page_size": 100}
     if first_view.get("next_page"):
         summary["next_page"] = first_view["next_page"]
+    if value.get("repair_groups"):
+        groups = value["repair_groups"]
+        summary["repair_counts"] = {code: len(paths) for code, paths in groups.items()}
+        if len(review_runtime.canonical(groups)) < 4096:
+            summary["repair_groups"] = groups
+        else:
+            summary["repair_cursor"] = {"op": "view", "artifact": artifact, "pointer": "/repair_groups"}
     while len(review_runtime.canonical(summary)) > VIEW_LIMIT and summary["fields"]:
         summary["fields"] = summary["fields"][:len(summary["fields"]) // 2]
         if isinstance(value, dict) and len(summary["fields"]) < len(value):
@@ -1628,6 +1720,8 @@ def compact(value, context, *, force=False):
                                           "offset": len(summary["fields"]), "page_size": 100}
     if len(review_runtime.canonical(summary)) > VIEW_LIMIT:
         summary.pop("error", None)  # The complete error remains in the artifact.
+    if len(review_runtime.canonical(summary)) > VIEW_LIMIT:
+        summary.pop("repair_groups", None)
     if len(review_runtime.canonical(summary)) > VIEW_LIMIT:
         raise ValueError("artifact continuation does not fit the response limit")
     return summary
@@ -1779,8 +1873,32 @@ def shared_step(outcome, content_ids):
     return {**outcome, "schema": "ReleaseReviewStep/v2", "operations": operations, "contents": contents}
 
 
+def saved_citation(context, manifest, read_id=None, line_start=None, line_end=None):
+    """Produce a bounded citation and candidates. Only the reviewer selects causal links."""
+    import review_worklist
+    record = manifest["operations"].get(read_id) if isinstance(read_id, str) else None
+    if not record or not record.get("read_identity"):
+        raise ValueError("cite requires the id of a saved read or read-window operation")
+    result = review_runtime.load_view(context, record["artifact"])
+    evidence = {name: result[name] for name in ("repo", "source", "ref", "path")}
+    if list(evidence.values()) != record["read_identity"]:
+        raise ValueError("saved read identity mismatch")
+    first = result.get("line_start", 1)
+    last = first + len(result["lines"]) - 1
+    if line_start is None and line_end is None:
+        line_start, line_end = first, last
+    if not (type(line_start) is int and type(line_end) is int and first <= line_start <= line_end <= last):
+        raise ValueError(f"cite requires a nonempty range inside the saved read ({first}..{last})")
+    evidence.update(line_start=line_start, line_end=line_end)
+    return {"evidence": evidence, "available_range": [first, last],
+            "diff_root_candidates": review_worklist.risk_root_candidates(manifest, [evidence]),
+            "merge_parent_ids": [view["id"] for view in manifest.get("required_merge_views", [])
+                                 if evidence["repo"] == "entry" and evidence["path"] in view["paths"]
+                                 and (evidence["source"] != "merge-parent" or evidence["ref"] == view["parent"])]}
+
+
 def step(root, identifier, operations=None, *, requests_file=None, worklist=None, updates_file=None,
-         response_format="legacy", managed_paging=False):
+         response_format="legacy", managed_paging=False, worklist_offset=0, worklist_limit=None):
     import evidence as ev
     import frozen_evidence
     path = job_path(root, identifier)
@@ -1819,6 +1937,10 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                             **({"draft_update": updates_result} if updates_result is not None else {})}
                 if requests_file is not None and worklist is not None:
                     return input_failure("requests-file and worklist are mutually exclusive")
+                if (type(worklist_offset) is not int or worklist_offset < 0
+                        or worklist_limit is not None and (type(worklist_limit) is not int or worklist_limit <= 0)
+                        or worklist is None and (worklist_offset or worklist_limit is not None)):
+                    return input_failure("worklist slicing requires --worklist, a nonnegative offset and a positive limit")
                 if response_format not in ("legacy", "auto"):
                     return input_failure("invalid response format")
                 state = session_progress(context, identifier, job)
@@ -1827,7 +1949,8 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                 if updates_file is not None:
                     try:
                         draft_started = time.perf_counter()
-                        updates_result = apply_updates_file(context, identifier, updates_file)
+                        updates_result = apply_updates_file(context, identifier, updates_file,
+                                                          strict=job.get("evidence_policy") == review_paging.RECEIPT_POLICY)
                         draft_update_seconds = time.perf_counter() - draft_started
                     except (OSError, ValueError) as exc:
                         message = coordination.safe_error(exc)
@@ -1837,6 +1960,11 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                 if requests_file is not None or worklist is not None:
                     try:
                         operations = worklist_operations(worklist) if worklist is not None else coordination.read_json(requests_file)
+                        if worklist is not None:
+                            total_operations = len(operations)
+                            if worklist_offset > total_operations:
+                                return input_failure("worklist offset exceeds the request count")
+                            operations = operations[worklist_offset:][:worklist_limit]
                     except (OSError, ValueError) as exc:
                         return input_failure(coordination.safe_error(exc))
                 if operations is None and updates_file is not None:
@@ -1862,12 +1990,13 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                                     raise ValueError("operation id already has different input")
                             kind = operation.get("op")
                             args = {key: value for key, value in operation.items() if key not in ("id", "op")}
-                            if kind not in ("read", "read-window", "search", "list", "instructions", "patch", "view"):
+                            if kind not in ("read", "read-window", "search", "list", "instructions", "patch", "view", "cite"):
                                 raise ValueError("unsupported step operation")
                             allowed_args = (set(ev.REQUEST_FIELDS) - {"action"} if kind in
                                             ("read", "read-window", "search", "list") else
                                             {"path", "repo", "encoding"} if kind == "patch" else
                                             {"repo"} if kind == "instructions" else
+                                            {"read_id", "line_start", "line_end"} if kind == "cite" else
                                             {"artifact", "pointer", "offset", "page_size", "string_offset"})
                             unknown_args = sorted(set(args) - allowed_args)
                             if unknown_args:
@@ -1876,7 +2005,7 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                                 prefetched_repos.clear()
                             repo_id = args.get("repo", "entry")
                             repo = ev.repository(manifest, repo_id)
-                            if kind != "view" and repo.get("status") != "captured":
+                            if kind not in ("view", "cite") and repo.get("status") != "captured":
                                 raise ValueError(repo.get("reason") or "Requested Repo was not captured.")
                         except (ValueError, KeyError, TypeError, OSError) as exc:
                             message = coordination.safe_error(exc)
@@ -1894,7 +2023,7 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                             continue
                         # Source damage is terminal. Validation is once per used
                         # Repo in this round, never for pure artifact navigation.
-                        if kind != "view" and repo_id not in checked:
+                        if kind not in ("view", "cite") and repo_id not in checked:
                             frozen_evidence.validate_for_step(context, repo, None if anchors is None else anchors[repo_id])
                             checked.add(repo_id)
                         if kind in ("read", "read-window") and repo_id not in prefetched_repos:
@@ -1969,6 +2098,8 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                                         operation_metrics["metrics"]["evidence_read_seconds"] += elapsed
                             elif kind == "view":
                                 result = artifact_view(context, **args)
+                            elif kind == "cite":
+                                result = saved_citation(context, manifest, **args)
                             elif kind == "patch":
                                 if set(args) - {"path", "repo", "encoding"} or args.get("path") not in ("diff.patch", "release.patch", "merge-output.txt"):
                                     raise ValueError("patch must name a captured patch and may include an explicit encoding")
@@ -2014,6 +2145,10 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                 if changed:
                     review_runtime.save_manifest(context, manifest)
             step_metrics = operation_metrics["metrics"]
+            if worklist is not None:
+                cursor = worklist_offset + outcome["next_index"]
+                outcome["worklist_progress"] = {"offset": worklist_offset, "total": total_operations,
+                                                "next_offset": cursor if cursor < total_operations else None}
             update(root, identifier, state="reviewing", phase="review", last_step={key: outcome[key] for key in ("complete", "next_index")},
                    errors=[],
                    metrics={**job.get("metrics", {}),
@@ -2047,7 +2182,9 @@ def step(root, identifier, operations=None, *, requests_file=None, worklist=None
                 artifact = state.get("paging_artifact")
                 if large and result["operations"]:
                     paging = review_paging.load(context, identifier, artifact)
-                    review_paging.seed(context, paging, result)
+                    grouped = job.get("evidence_policy") == review_paging.RECEIPT_POLICY
+                    projection = shared if grouped and response_format == "auto" else result
+                    review_paging.seed(context, paging, projection, grouped=grouped)
                     artifact = review_runtime.store_view(context, paging)
                     if artifact != state.get("paging_artifact"):
                         state["paging_artifact"] = artifact
@@ -2166,6 +2303,12 @@ def finish(root, identifier):
                 raise release_report.DraftValidationError(pending_message(progress), code="update.pending",
                                                           pointer="/pending_update")
             unread = unread_evidence(context, identifier, progress)
+            gate = reading_gate(context, identifier, job, progress, unread)
+            if gate.get("next_action") == "continue-reading":
+                raise release_report.DraftValidationError(
+                    "仍有待讀證據，沿同一 request 續讀並確認，再重新檢查。", code="evidence.unread", pointer="/progress")
+            if "read_obstruction" in gate:
+                unread["obstruction"] = gate["read_obstruction"]
             update(root, identifier, state="validating", phase="validation")
             with active.activate():
                 release_report._publish_report(context, context / "review-result-draft.json",
@@ -2266,6 +2409,8 @@ def parser():
         value.add_argument("--" + name)
     value.add_argument("--requests-file", type=Path)
     value.add_argument("--worklist", type=Path)
+    value.add_argument("--worklist-offset", type=int, default=0)
+    value.add_argument("--worklist-limit", type=int)
     value.add_argument("--response-format", choices=("legacy", "auto"), default="legacy")
     value.add_argument("--updates-file", type=Path)
     value.add_argument("--summary", action="store_true")
@@ -2317,6 +2462,7 @@ def main(argv=None):
             if args.command == "step":
                 result = step(root, args.request_id, requests_file=args.requests_file,
                               worklist=args.worklist, updates_file=args.updates_file,
+                              worklist_offset=args.worklist_offset, worklist_limit=args.worklist_limit,
                               response_format=args.response_format, managed_paging=args.response_format == "auto")
                 code = 0 if result["complete"] else 3
             elif args.command == "check":
@@ -2381,7 +2527,9 @@ def main(argv=None):
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
         import sys
         error_output = json.dumps({"error": coordination.safe_error(exc), "request_id": args.request_id,
-                                   "terminal": True,
+                                   "terminal": args.command != "view",
+                                   **({"code": "evidence.view-failed", "session_unchanged": True,
+                                       "next_action": "status --summary"} if args.command == "view" else {}),
                                    **({"git_coordination": exc.git_coordination} if hasattr(exc, "git_coordination") else {}),
                                    **({"preflight": exc.preflight} if hasattr(exc, "preflight") else {})}, ensure_ascii=False) + "\n"
         if not read_only:

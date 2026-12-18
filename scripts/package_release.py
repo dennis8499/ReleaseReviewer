@@ -8,7 +8,46 @@ import hashlib
 from pathlib import Path
 import re
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+import yaml
+
 TEXT_SUFFIXES = {".md", ".py", ".yaml", ".yml", ".json", ".txt", ".toml", ".cs", ".ps1"}
+PACKAGE_NAME = "release-reviewer"
+
+
+def load_mapping(text, label):
+    try:
+        value = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{label} YAML 格式錯誤：{exc}") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} 必須是 YAML mapping。")
+    return value
+
+
+def validate_metadata(skill):
+    document = (skill / "SKILL.md").read_text(encoding="utf-8-sig")
+    lines = document.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise ValueError("SKILL.md 缺少 YAML frontmatter 起始標記。")
+    try:
+        end = lines.index("---", 1)
+    except ValueError as exc:
+        raise ValueError("SKILL.md 缺少 YAML frontmatter 結尾標記。") from exc
+    frontmatter = load_mapping("\n".join(lines[1:end]), "SKILL.md frontmatter")
+    for field in ("name", "description"):
+        if not isinstance(frontmatter.get(field), str) or not frontmatter[field].strip():
+            raise ValueError(f"SKILL.md frontmatter 的 {field} 必須是非空字串。")
+    if frontmatter["name"] != PACKAGE_NAME:
+        raise ValueError(f"SKILL.md name 必須符合套件目錄名稱 {PACKAGE_NAME}。")
+
+    agent = load_mapping((skill / "agents/openai.yaml").read_text(encoding="utf-8-sig"),
+                         "agents/openai.yaml")
+    interface = agent.get("interface")
+    if not isinstance(interface, dict):
+        raise ValueError("agents/openai.yaml 必須包含 interface mapping。")
+    for field in ("display_name", "short_description", "default_prompt"):
+        if not isinstance(interface.get(field), str) or not interface[field].strip():
+            raise ValueError(f"agents/openai.yaml interface.{field} 必須是非空字串。")
 
 
 def canonical_bytes(path: Path) -> bytes:
@@ -52,6 +91,7 @@ def build_release(skill: Path, destination: Path) -> Path:
     for relative in required:
         if not (skill / relative).is_file():
             raise ValueError(f"套件缺少必要檔案：{relative}")
+    validate_metadata(skill)
     files = []
     for path in sorted(skill.rglob("*")):
         if path.is_symlink() or (getattr(path, "is_junction", lambda: False)()):

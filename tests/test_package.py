@@ -10,6 +10,29 @@ spec.loader.exec_module(packaging)
 
 
 class PackageTests(RepoTest):
+    def test_skill_and_agent_metadata_are_validated(self):
+        import shutil
+
+        cases = (
+            ("missing-frontmatter", "SKILL.md", "# Missing metadata\n", "frontmatter"),
+            ("invalid-frontmatter-yaml", "SKILL.md",
+             "---\nname: [unfinished\ndescription: A skill.\n---\n", "YAML"),
+            ("missing-description", "SKILL.md", "---\nname: release-reviewer\n---\n# Skill\n", "description"),
+            ("wrong-name", "SKILL.md", "---\nname: another-skill\ndescription: A skill.\n---\n", "release-reviewer"),
+            ("invalid-agent-yaml", "agents/openai.yaml", "interface: [unterminated\n", "YAML"),
+            ("missing-agent-field", "agents/openai.yaml",
+             "interface:\n  display_name: Name\n  short_description: Summary\n", "default_prompt"),
+            ("invalid-agent-type", "agents/openai.yaml",
+             "interface:\n  display_name: 5\n  short_description: Summary\n  default_prompt: Prompt\n", "display_name"),
+        )
+        for folder, relative, content, message in cases:
+            with self.subTest(case=folder):
+                copied = self.root / folder
+                shutil.copytree(SKILL, copied)
+                (copied / relative).write_text(content, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, message):
+                    packaging.build_release(copied, self.root / f"dist-{folder}")
+
     def test_check_references_and_all_helper_imports(self):
         import shutil
         copied = self.root / "package-contract"

@@ -4,7 +4,7 @@ ReleaseReviewer 是獨立的 Codex Skill。以固定分支差異找出本次引�
 
 ## 安裝與使用
 
-需要 Codex、本機 Python 3.10+ 及支援 `merge-tree --write-tree` 與 `--merge-base` 的 Git。將 `skills/release-reviewer` 放入 Codex 的 Skills 目錄，或解壓正式版 ZIP。透過 GitlabWorkSpace 使用時，由工作台的 WorkflowKit 安裝對應版本。[GitHub Releases](https://github.com/dennis8499/ReleaseReviewer/releases)
+目前支援 Windows、Codex、本機 Python 3.10+ 及支援 `merge-tree --write-tree` 與 `--merge-base` 的 Git；Linux 與 macOS 尚未納入支援矩陣。將 `skills/release-reviewer` 放入 Codex 的 Skills 目錄，或解壓正式版 ZIP。透過 GitlabWorkSpace 使用時，由工作台的 WorkflowKit 安裝對應版本。[GitHub Releases](https://github.com/dennis8499/ReleaseReviewer/releases)
 
 ~~~text
 $release-reviewer Repo=OrderService 基礎分支=main 比較分支=feature/payment
@@ -24,11 +24,12 @@ $release-reviewer Repo=OrderService 基礎分支=origin/main 比較分支=origin
 ## 驗證
 
 ~~~powershell
+python -m pip install -r requirements-dev.txt
 python -X utf8 -B -m unittest discover -s tests -v
 python -X utf8 -B scripts/test_release_ci.py -v
 python -X utf8 -B scripts/package_release.py --output-dir "<候選套件目錄>"
 ~~~
 
-Windows CI 使用 Python 3.10 與 3.14 驗證。實際模型的判斷品質以固定來源盲測及獨立評分核對。[模型評分](docs/review-reliability.md)
+`requirements-dev.txt` 只包含打包 metadata 驗證用的開發依賴，不會放進 Skill 套件。Windows CI 使用 Python 3.10 與 3.14 驗證；`v*` tag 會跑完整矩陣，再由同次 workflow 建置、驗證 checksum 並發布套件。Skill 提示或規則變更，以及正式發版前，須執行完整模型盲測與獨立評分；一般 helper PR 不跑模型盲測。[模型評分](docs/review-reliability.md)
 
 [v0.14.0 版本說明](docs/releases/v0.14.0.md) · [版本紀錄](CHANGELOG.md) · [發版證據](docs/releases/)

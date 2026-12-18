@@ -1,5 +1,11 @@
 # ReleaseReviewer 驗證
 
+## 執行時機
+
+一般 helper-only PR 執行 README 的單元測試、release contract tests 和套件建置。修改 `SKILL.md`、`references/` 或 `agents/openai.yaml` 的提示／規則時，候選內容合併前執行完整模型盲測和獨立評分；每次正式發版前也須確認對應候選 payload 已通過。盲測使用全案例矩陣及下列 holdout，不納入一般 PR CI。若發版內容與已評分的 payload hash 不同，須重跑。
+
+在 `docs/releases/vX.Y.Z.md` 記錄候選 payload SHA-256、完整矩陣 SHA-256、獨立評分檔 SHA-256 和驗收結果；完整矩陣及評分檔保留在本機或受控的驗收儲存位置。
+
 ## 固定來源與報告
 
 在 Windows 執行回歸前，為每個測試程序分別建立位於 Git 儲存庫外的短暫存目錄，並僅在該程序設定 `TEMP`、`TMP`、`TMPDIR`。長路徑測試會以 UTF-16 單位核對 240、264、320 三種路徑。若初始目錄太長，改用更短的測試根目錄後重跑，保留原長度斷言。
@@ -23,11 +29,7 @@ Windows 首次確認 Git 工作狀態需要啟動兩個監督程序，因此整�
 用同一批 source-only fixture 比較無 Skill、固定基準版和候選版。此輪基準為 v0.12.10（`85310845eda78b98f8492c5b17942bd3c8c04202`）的 `skills/release-reviewer`。沿用 runner 的三個設定模型，每格三次。基準、候選及輸出分開存放。將 fixture 放在所有 Git Repo 外的短路徑，以專用 Codex profile 登入或使用 CLI 認證環境。
 
 ~~~powershell
-$releaseReviewCases = @(
-    '--case', 'p0', '--case', 'p1', '--case', 'preexisting',
-    '--case', 'group-contract', '--case', 'release-additions', '--case', 'single-scope'
-)
-python -X utf8 -B scripts/run_quality_matrix.py --baseline-skill-dir "<基準 skill>" --candidate-skill-dir skills/release-reviewer --scratch-dir "<Repo 外短路徑>" --codex-home "<專用 profile>" --output-dir "<新結果目錄>" --runs 3 @releaseReviewCases
+python -X utf8 -B scripts/run_quality_matrix.py --baseline-skill-dir "<基準 skill>" --candidate-skill-dir skills/release-reviewer --scratch-dir "<Repo 外短路徑>" --codex-home "<專用 profile>" --output-dir "<新結果目錄>" --runs 3
 ~~~
 
 保留未遮蔽的 fixture 來源供獨立評審查證。模型依任務審查來源；oracle 存在每個 fixture 工作區外。收集已遮蔽報告、來源與版本身分、隔離證據及發布收據。執行 fixture 的可觀察行為可證實案例成立。語意評分需另外比對實際報告。
@@ -39,16 +41,16 @@ python -X utf8 -B scripts/run_quality_matrix.py --baseline-skill-dir "<基準 sk
 - `deployment_dependencies` 核對新增 API、設定檔、資料表及案例要求的部署項。用已存在或等價移動的項目核對誤報。
 
 ~~~powershell
-python -X utf8 -B scripts/score_quality_matrix.py --matrix "<結果>/quality-matrix.json" --scores "<獨立評分.json>" --output "<新 quality-scored.json>" @releaseReviewCases
+python -X utf8 -B scripts/score_quality_matrix.py --matrix "<結果>/quality-matrix.json" --scores "<獨立評分.json>" --output "<新 quality-scored.json>"
 ~~~
 
-評分器檢查同一情境子集、三個模型、三個條件、每格至少三次，以及報告／矩陣 SHA 和隔離證據。候選的每個關鍵準則須通過。對照 `semantic_cells` 的模型、案例、準則通過率與分數差，記錄未取得的樣本。省略 `--case` 可執行和評分全案例。
+評分器檢查完整案例集合、三個模型、三個條件、每格至少三次，以及報告／矩陣 SHA 和隔離證據。候選的每個關鍵準則須通過。對照 `semantic_cells` 的模型、案例、準則通過率與分數差，記錄未取得的樣本。
 
 離線測試、CLI 隔離探測及模型語意結果各自記錄。保存實際測到的結果與限制。
 
 ### 來源與保留案例
 
-預設 17 個案例共有 459 份報告，上述 6 個案例子集共有 162 份。兩組數量有重疊。若使用專用測試設定檔，先確認已登入。評分器會比對同案例的所有樣本，要求 `source_proof` 中的預期版本、執行前後的入口 base／head 和範圍內的關聯 Repo HEAD 一致。尚無 commit 的關聯 Repo 會保留空版本和未取得狀態。
+完整矩陣的 17 個案例共產生 459 份報告；另跑兩個 holdout 案例共 54 份。發版驗收使用這兩組完整案例，不使用六案例子集。若使用專用測試設定檔，先確認已登入。評分器會比對同案例的所有樣本，要求 `source_proof` 中的預期版本、執行前後的入口 base／head 和範圍內的關聯 Repo HEAD 一致。尚無 commit 的關聯 Repo 會保留空版本和未取得狀態。
 
 安裝 Skill 的兩組還須提供相符的工作紀錄、報告內嵌版本和零次 Git fetch 的紀錄。這個計數只涵蓋 helper 的 Git fetch。無 Skill 組的 `fixture-only` 只證明測試來源，實際引用須由獨立評審判讀。缺少證據的歷史矩陣無法通過新版驗收。六個布林準則只計算樣本通過率。
 
@@ -63,6 +65,12 @@ $holdoutCases = @('--case', 'holdout-expiry', '--case', 'holdout-expiry-safe')
 ~~~
 
 ### 效能回歸
+
+一般 PR 不執行實際 benchmark smoke。需要手動確認 benchmark 執行路徑時執行：
+
+~~~powershell
+python -X utf8 -B scripts/test_benchmark_smoke.py -v
+~~~
 
 在相同主機上交替執行固定基準和候選版。過程中保持受測目錄不變，輸出寫在兩個目錄以外。
 

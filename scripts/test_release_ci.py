@@ -146,7 +146,8 @@ class PublicationTests(unittest.TestCase):
 
     def existing_api(self, *, draft=False, assets=None):
         selected_assets = list(assets if assets is not None else [
-            {"id": 1, "name": name} for name in self.files])
+            {"id": asset_id, "name": name}
+            for asset_id, name in enumerate(self.files, start=1)])
         api = FakeGitHub(self.files, {**self.release, "draft": draft}, selected_assets)
         api.downloads = {row["id"]: self.files[row["name"]] for row in selected_assets}
         api.next_asset_id = max((row["id"] for row in selected_assets), default=0) + 1
@@ -234,7 +235,8 @@ class WorkflowContractTests(unittest.TestCase):
         text = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         cells = re.findall(r"^\s+- cell: (\S+)$", text, flags=re.M)
         self.assertEqual(set(cells), {"windows-py3.10", "windows-py3.14"})
-        for required in ("pull_request:", "pip install -r requirements-dev.txt",
+        for required in ("pull_request:",
+                         "python -m pip install --disable-pip-version-check -r requirements-dev.txt",
                          "scripts/release_ci.py check-tag", "scripts/release_ci.py verify",
                          "scripts/release_ci.py publish", "actions/upload-artifact@",
                          "actions/download-artifact@", "needs: validate"):

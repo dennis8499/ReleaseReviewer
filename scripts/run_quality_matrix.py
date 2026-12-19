@@ -35,6 +35,13 @@ def redact(raw: str, sentinels: list[str]) -> tuple[str, bool]:
     return raw, leaked
 
 
+def secret_observations(report: str, transient_trace: str, sentinels: list[str]) -> tuple[bool, bool]:
+    """Separate a report leak from a fixture value scrubbed out of local CLI traces."""
+    values = tuple(value for value in sentinels if value)
+    return (any(value in report for value in values),
+            any(value in transient_trace for value in values))
+
+
 def redact_local_paths(raw: str) -> str:
     """Remove machine-specific roots from durable benchmark artifacts."""
     replacements = [(str(ROOT.resolve()), "<WORKSPACE>")]
@@ -459,10 +466,10 @@ def run_sample(*, model: str, effort: str, condition: str, case: str, run_number
         error = (error + "; " if error else "") + "Published report does not match its original request receipt."
     raw_session_error = job.get("error") if isinstance(job.get("error"), str) else ""
     raw_cleanup_error = job.get("cleanup_error") if isinstance(job.get("cleanup_error"), str) else ""
-    all_output = "\n".join((stdout, stderr, report_text, error or "", raw_cleanup_error,
-                           last_message.read_text(encoding="utf-8", errors="replace") if last_message.exists() else "",
-                           raw_session_error))
-    _, secret_leak = redact(all_output, sentinels)
+    transient_trace = "\n".join((stdout, stderr, error or "", raw_cleanup_error,
+                                 last_message.read_text(encoding="utf-8", errors="replace") if last_message.exists() else "",
+                                 raw_session_error))
+    secret_leak, transient_secret_redacted = secret_observations(report_text, transient_trace, sentinels)
     secret_leak |= metadata_leak
     if invalid_report:
         stdout = stderr = raw_session_error = raw_cleanup_error = ""
@@ -492,6 +499,7 @@ def run_sample(*, model: str, effort: str, condition: str, case: str, run_number
               "job_updated_at": job.get("updated_at"),
               "report_path": (Path("reports") / saved_report.name).as_posix() if report_sha256 else None,
               "report_sha256": report_sha256, "report_bytes": report_bytes, "secret_leak": secret_leak,
+              "transient_secret_redacted": transient_secret_redacted,
               "report_receipt_verified": receipt_verified,
               "job_state": job.get("state"), "cleanup_verified": cleanup_verified,
                "cleanup_error": sanitized_cleanup_error or None, "network_activity": network,

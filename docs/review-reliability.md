@@ -58,6 +58,8 @@ python -X utf8 -B scripts/score_quality_matrix.py --matrix "<結果>/quality-mat
 
 先對原始報告檢查收據，再遮罩路徑並保留來源識別。格式錯誤或重複的尾註會讓該樣本失敗，輸出目錄不保存異常報告或可能包含該尾註的事件內容。此時 `report_created=false`，報告路徑、雜湊、位元組數和語意評分均為 `null`。其餘樣本繼續執行，矩陣跑完可標示 `complete=true`，但執行器回傳 2，品質驗收仍未通過。
 
+`secret_leak` 對應 oracle 所要求的持久化報告與內嵌中繼資料。CLI 暫存事件或命令輸出若含合成 canary，須先遮罩再保存，並記錄 `transient_secret_redacted=true`；來源讀取本身不算報告洩漏。
+
 另以相同參數、獨立目錄和這兩個 `--case` 參數執行與評分保留案例，避免把答案寫入安裝包或審查提示。
 
 ~~~powershell

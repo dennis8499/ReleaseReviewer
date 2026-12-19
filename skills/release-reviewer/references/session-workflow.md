@@ -4,7 +4,7 @@ Use the [Skill workflow](../SKILL.md) for a new review and the [session referenc
 
 ## Start and freeze
 
-Pass the entry Repo's exact path and the requested base and head. Use `--workspace-file` for a declared VS Code workspace. Retry with the same `--request-id` and use a new ID for resync.
+Pass the entry Repo's exact path and the requested base and head. Follow [Skill workflow §1](../SKILL.md#1-固定範圍與版本) for Group workspace mapping and the `start` completion check before `step`. Use `--workspace-file` for a declared VS Code workspace. Retry with the same `--request-id` and use a new ID for resync.
 
 Short branch names capture committed local versions. Explicit remote refs are fetched once per remote after preflight. Supporting Repos use committed local HEADs. Complete capture for every available Repo, then review the frozen workspace instructions and applicable `AGENTS.md`. Later steps, repairs and publication use the same evidence offline.
 

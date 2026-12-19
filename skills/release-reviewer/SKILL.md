@@ -7,7 +7,7 @@ description: 上版審查指定 Repo 的分支差異，追查跨 Repo 契約，�
 
 ## 1. 固定範圍與版本
 
-確認入口 Repo、base 與 head。以 `scripts/review_session.py capabilities` 做[執行環境預檢](references/session-workflow.md#runtime-預檢)。單庫以入口 Git 根為 `--workspace`，Group 用已宣告的工作區，VS Code 多根工作區帶 `--workspace-file`。
+確認入口 Repo、base 與 head，並沿用使用者宣告的完整工作區邊界。單庫以入口 Git 根作為 `--workspace`；Group 以完整宣告工作區根作為 `--workspace`，入口 Repo 的實際路徑作為 `--project`。提示中的 `Workspace boundary` 是 Group 的工作區根。`capabilities` 與 `start` 使用同一工作區；VS Code 多根工作區帶 `--workspace-file`。以 `scripts/review_session.py capabilities` 做[執行環境預檢](references/session-workflow.md#runtime-預檢)，通過後立即執行下方 `start`。Capture 完成條件是 `start` 回傳 `request_id`、`runtime_root`、`context_dir`、`draft_path` 和 `files`，且 manifest 列出工作區內每個可用 Git Repo，再進入 `step`。
 
 ~~~powershell
 python -X utf8 -B "<skill>/scripts/review_session.py" start --workspace "<workspace>" --project "<Repo>" --base "<base>" --head "<head>"

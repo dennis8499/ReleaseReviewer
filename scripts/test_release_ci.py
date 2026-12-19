@@ -27,6 +27,7 @@ class ReleaseHelpersTests(unittest.TestCase):
         version.parent.mkdir(parents=True)
         version.write_text("1.2.3\n", encoding="utf-8")
 
+    @mock.patch.dict(os.environ, {"GITHUB_SHA": ""})
     def test_tag_must_match_version_point_at_head_and_be_in_main(self):
         sha = "a" * 40
         with mock.patch.object(ci, "git", side_effect=[sha, sha, "b" * 40]), \

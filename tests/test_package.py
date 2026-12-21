@@ -1,15 +1,26 @@
 import hashlib
 import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
 from zipfile import ZipFile
 
-from support import *
+from support import ROOT, SKILL, RepoTest, command_env, draft_for, python, save_draft
 
 spec = importlib.util.spec_from_file_location("package_release", ROOT / "scripts/package_release.py")
 packaging = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packaging)
 
 
-class PackageTests(RepoTest):
+class PackageStructureTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="release-reviewer-package-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
     def test_skill_and_agent_metadata_are_validated(self):
         import shutil
 
@@ -119,6 +130,8 @@ class PackageTests(RepoTest):
         self.assertFalse(runtime.exists())
         self.assertTrue(capability["features"]["read_window"])
 
+
+class PackageIntegrationTests(RepoTest):
     def test_unpacked_skill_captures_and_publishes_without_merge_reviewer(self):
         archive = packaging.build_release(SKILL, self.root / "dist")
         with ZipFile(archive) as zipped:

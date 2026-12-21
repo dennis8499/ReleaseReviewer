@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -101,6 +102,39 @@ class ReleaseHelpersTests(unittest.TestCase):
                 mock.patch("builtins.print"):
             self.assertEqual(ci.main(["verify", "--root", str(self.root), "--artifact-dir", str(directory)]), 0)
         self.assertEqual(hash_asset.call_count, len(names))
+
+    def test_record_requires_a_valid_package_before_writing_proof(self):
+        directory = self.root / "dist"
+        directory.mkdir()
+        archive_name, checksum_name = ci.asset_names("1.2.3")
+        archive = b"standalone skill"
+        archive_path = directory / archive_name
+        archive_path.write_bytes(b"changed")
+        (directory / checksum_name).write_text(
+            f"{hashlib.sha256(archive).hexdigest()}  {archive_name}\n", encoding="utf-8")
+        sha = "a" * 40
+        environment = {
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_SHA": sha,
+            "GITHUB_RUN_ID": "10",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": "refs/heads/main",
+        }
+        actual = [ci.platform.system(), f"{ci.sys.version_info.major}.{ci.sys.version_info.minor}"]
+        with mock.patch.dict(os.environ, environment), \
+                mock.patch.dict(ci.MATRIX, {ci.CANONICAL: actual}), \
+                mock.patch.object(ci, "git", return_value=sha):
+            with self.assertRaisesRegex(ci.ReleaseError, "ZIP checksum differs"):
+                ci.record(self.root, "owner/ReleaseReviewer", directory)
+            proof_path = directory / "release-proof.json"
+            self.assertFalse(proof_path.exists())
+            archive_path.write_bytes(archive)
+            ci.record(self.root, "owner/ReleaseReviewer", directory)
+
+        proof = json.loads(proof_path.read_text(encoding="utf-8"))
+        self.assertEqual(proof["files"][archive_name],
+                         {"sha256": hashlib.sha256(archive).hexdigest(), "bytes": len(archive)})
 
 
 class FakeGitHub:
@@ -272,7 +306,7 @@ class WorkflowContractTests(unittest.TestCase):
         for required in ("pull_request:",
                          "python -m pip install --disable-pip-version-check -r requirements-dev.txt",
                          "scripts/release_ci.py check-tag", "scripts/release_ci.py select",
-                         "scripts/release_ci.py verify", "scripts/release_ci.py record",
+                         "scripts/release_ci.py record",
                          "scripts/release_ci.py publish", "actions/upload-artifact@",
                          "needs: [select, tag_check, validate]", "--fallback-current-run",
                          "retention-days: 14"):
@@ -280,6 +314,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("release-package-${{ github.sha }}-${{ github.run_attempt }}", text)
         self.assertIn("reuse_run_id", text)
         self.assertIn("release-proof.json", text)
+        self.assertNotIn("scripts/release_ci.py verify", text)
         self.assertNotIn("actions/download-artifact@", text)
         self.assertNotIn("--clobber", text)
         before_publish, publish = text.split("\n  publish:\n", 1)

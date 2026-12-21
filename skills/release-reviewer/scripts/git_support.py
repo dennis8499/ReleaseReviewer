@@ -8,20 +8,13 @@ Only explicit-ref review is included; no runtime dependency on that project.
 from __future__ import annotations
 
 
-import argparse
 from contextlib import contextmanager
 
 
 import contextvars
 
 
-import hashlib
-
-
 import json
-
-
-import math
 
 
 import os
@@ -31,9 +24,6 @@ from uuid import uuid4
 import re
 
 
-import shutil
-
-
 import stat
 
 
@@ -41,17 +31,10 @@ import subprocess
 import git_network_lease
 
 
-import sys
-
-
-import tempfile
 import time
 
 
 from dataclasses import dataclass
-
-
-from datetime import datetime, timezone
 
 
 from pathlib import Path, PurePosixPath, PureWindowsPath

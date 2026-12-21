@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import re
 import time
-import uuid
 
 import git_network_lease
 from review_redaction import redact

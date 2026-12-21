@@ -87,10 +87,7 @@ jobs:
       - name: Build canonical standalone Skill package
         if: matrix.cell == 'windows-py3.14'
         run: python -X utf8 -B scripts/package_release.py --output-dir dist
-      - name: Verify package inventory and checksum
-        if: matrix.cell == 'windows-py3.14'
-        run: python -X utf8 -B scripts/release_ci.py verify --artifact-dir dist
-      - name: Record canonical package provenance
+      - name: Verify package and record canonical provenance
         if: matrix.cell == 'windows-py3.14'
         run: python -X utf8 -B scripts/release_ci.py record --artifact-dir dist
       - name: Save the canonical package and proof for fourteen days

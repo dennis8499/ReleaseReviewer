@@ -264,21 +264,23 @@ class PublicationTests(unittest.TestCase):
 
 
 class WorkflowContractTests(unittest.TestCase):
-    def test_workflow_runs_full_matrix_and_publishes_same_run_tag_artifact(self):
+    def test_workflow_reuses_main_proof_and_falls_back_to_full_tag_matrix(self):
         root = Path(__file__).resolve().parents[1]
         text = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         cells = re.findall(r"^\s+- cell: (\S+)$", text, flags=re.M)
         self.assertEqual(set(cells), {"windows-py3.10", "windows-py3.14"})
         for required in ("pull_request:",
                          "python -m pip install --disable-pip-version-check -r requirements-dev.txt",
-                         "scripts/release_ci.py check-tag", "scripts/release_ci.py verify",
+                         "scripts/release_ci.py check-tag", "scripts/release_ci.py select",
+                         "scripts/release_ci.py verify", "scripts/release_ci.py record",
                          "scripts/release_ci.py publish", "actions/upload-artifact@",
-                         "actions/download-artifact@", "needs: validate"):
+                         "needs: [select, tag_check, validate]", "--fallback-current-run",
+                         "retention-days: 14"):
             self.assertIn(required, text)
-        for removed in ("release_ci.py select", "release_ci.py record", "reuse_run_id",
-                        "release-proof.json", "--fallback-current-run"):
-            self.assertNotIn(removed, text)
-        self.assertIn("release-package-${{ github.sha }}", text)
+        self.assertIn("release-package-${{ github.sha }}-${{ github.run_attempt }}", text)
+        self.assertIn("reuse_run_id", text)
+        self.assertIn("release-proof.json", text)
+        self.assertNotIn("actions/download-artifact@", text)
         self.assertNotIn("--clobber", text)
         before_publish, publish = text.split("\n  publish:\n", 1)
         self.assertNotIn("contents: write", before_publish)

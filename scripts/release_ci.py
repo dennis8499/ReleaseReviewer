@@ -67,7 +67,7 @@ def validate_tag_target(root, tag):
     return head
 
 
-def validate_checksums(files, selected_version):
+def _validate_checksums(files, selected_version, digests=None):
     expected = set(asset_names(selected_version))
     require(set(files) == expected, "Release asset inventory differs")
     archive_name, checksum_name = asset_names(selected_version)
@@ -78,10 +78,15 @@ def validate_checksums(files, selected_version):
     require(len(lines) == 1, "Checksum file must contain exactly one entry")
     match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9_.+-]*)", lines[0])
     require(match is not None and match[2] == archive_name, "Malformed checksum entry")
-    require(digest(files[archive_name]) == match[1], "ZIP checksum differs")
+    archive_digest = digests.get(archive_name) if digests is not None else digest(files[archive_name])
+    require(archive_digest == match[1], "ZIP checksum differs")
 
 
-def load_assets(directory, selected_version):
+def validate_checksums(files, selected_version):
+    _validate_checksums(files, selected_version)
+
+
+def _load_assets(directory, selected_version):
     expected = set(asset_names(selected_version))
     require(directory.is_dir() and not directory.is_symlink(), "Artifact directory is missing or linked")
     entries = list(directory.iterdir())
@@ -89,7 +94,13 @@ def load_assets(directory, selected_version):
             all(path.is_file() and not path.is_symlink() for path in entries),
             "Artifact directory must contain only the expected ZIP and checksum")
     files = {path.name: path.read_bytes() for path in entries}
-    validate_checksums(files, selected_version)
+    asset_digests = {name: digest(data) for name, data in files.items()}
+    _validate_checksums(files, selected_version, asset_digests)
+    return files, asset_digests
+
+
+def load_assets(directory, selected_version):
+    files, _ = _load_assets(directory, selected_version)
     return files
 
 
@@ -183,7 +194,8 @@ def verify_assets(api, release, files, *, complete):
 
 def publish_assets(api, root, tag, files):
     selected_version = version(root)
-    validate_checksums(files, selected_version)
+    asset_digests = {name: digest(data) for name, data in files.items()}
+    _validate_checksums(files, selected_version, asset_digests)
     source_sha = validate_tag_target(root, tag)
     release = find_release(api, tag)
     if release is None:
@@ -212,7 +224,7 @@ def publish_assets(api, root, tag, files):
                 "Release was not published as requested")
     verify_assets(api, release, files, complete=True)
     return {"tag": tag, "sha": source_sha, "url": release["html_url"],
-            "assets": {name: {"sha256": digest(data), "bytes": len(data)}
+            "assets": {name: {"sha256": asset_digests[name], "bytes": len(data)}
                        for name, data in sorted(files.items())}}
 
 
@@ -231,8 +243,8 @@ def main(argv=None):
         if args.command == "check-tag":
             result = {"tag": args.tag, "sha": validate_tag_target(root, args.tag)}
         elif args.command == "verify":
-            files = load_assets(artifact_dir, version(root))
-            result = {"assets": {name: {"sha256": digest(data), "bytes": len(data)}
+            files, asset_digests = _load_assets(artifact_dir, version(root))
+            result = {"assets": {name: {"sha256": asset_digests[name], "bytes": len(data)}
                                  for name, data in sorted(files.items())}}
         else:
             require(args.repository, "GITHUB_REPOSITORY is required")

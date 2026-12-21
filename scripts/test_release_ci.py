@@ -77,6 +77,31 @@ class ReleaseHelpersTests(unittest.TestCase):
         with self.assertRaisesRegex(ci.ReleaseError, "only the expected"):
             ci.load_assets(directory, "1.2.3")
 
+    def test_artifact_loading_reuses_digests_for_checksum_validation(self):
+        directory = self.root / "dist"
+        directory.mkdir()
+        names = ci.asset_names("1.2.3")
+        archive = b"standalone skill"
+        checksum = f"{hashlib.sha256(archive).hexdigest()}  {names[0]}\n"
+        (directory / names[0]).write_bytes(archive)
+        (directory / names[1]).write_text(checksum, encoding="utf-8")
+        with mock.patch.object(ci, "digest", wraps=ci.digest) as hash_asset:
+            files = ci.load_assets(directory, "1.2.3")
+        self.assertEqual(hash_asset.call_count, len(files))
+
+    def test_verify_result_reuses_digests_from_asset_loading(self):
+        directory = self.root / "dist"
+        directory.mkdir()
+        names = ci.asset_names("1.2.3")
+        archive = b"standalone skill"
+        checksum = f"{hashlib.sha256(archive).hexdigest()}  {names[0]}\n"
+        (directory / names[0]).write_bytes(archive)
+        (directory / names[1]).write_text(checksum, encoding="utf-8")
+        with mock.patch.object(ci, "digest", wraps=ci.digest) as hash_asset, \
+                mock.patch("builtins.print"):
+            self.assertEqual(ci.main(["verify", "--root", str(self.root), "--artifact-dir", str(directory)]), 0)
+        self.assertEqual(hash_asset.call_count, len(names))
+
 
 class FakeGitHub:
     def __init__(self, files, release=None, assets=None):
@@ -159,6 +184,14 @@ class PublicationTests(unittest.TestCase):
         result = self.publish(api)
         self.assertEqual(result["sha"], self.source_sha)
         self.assertFalse(any(method in {"POST", "PATCH"} for _, method, _ in api.calls))
+
+    def test_publish_reuses_asset_digests_for_validation_and_result(self):
+        with mock.patch.object(ci, "digest", wraps=ci.digest) as hash_asset:
+            result = self.publish(self.existing_api())
+        self.assertEqual(hash_asset.call_count, len(self.files))
+        self.assertEqual(result["assets"], {
+            name: {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+            for name, data in sorted(self.files.items())})
 
     def test_conflicting_or_missing_formal_assets_are_refused(self):
         api = self.existing_api()

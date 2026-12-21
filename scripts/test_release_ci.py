@@ -28,6 +28,26 @@ class ReleaseHelpersTests(unittest.TestCase):
         version.parent.mkdir(parents=True)
         version.write_text("1.2.3\n", encoding="utf-8")
 
+    def test_describe_emits_release_manager_ci_contract(self):
+        source = {
+            "repository": "owner/ReleaseReviewer",
+            "sha": "a" * 40,
+            "workflow": ci.WORKFLOW,
+            "version": "1.2.3",
+            "matrix": ci.MATRIX,
+            "canonical": ci.CANONICAL,
+        }
+        with mock.patch.object(ci, "release_identity", return_value=source), \
+                mock.patch("builtins.print") as output:
+            self.assertEqual(ci.main(["describe", "--repository", source["repository"]]), 0)
+        contract = json.loads(output.call_args.args[0])
+        self.assertEqual(contract["repository"], source["repository"])
+        self.assertEqual(contract["sha"], source["sha"])
+        self.assertEqual(contract["workflow"], Path(source["workflow"]).name)
+        self.assertEqual(contract["version"], source["version"])
+        self.assertEqual(contract["cells"], source["matrix"])
+        self.assertEqual(contract["canonical"], source["canonical"])
+
     @mock.patch.dict(os.environ, {"GITHUB_SHA": ""})
     def test_tag_must_match_version_point_at_head_and_be_in_main(self):
         sha = "a" * 40

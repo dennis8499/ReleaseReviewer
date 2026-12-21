@@ -409,7 +409,7 @@ def publish_assets(api, root, tag, files, *, proof_run_id=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("check-tag", "verify", "record", "select", "publish"))
+    parser.add_argument("command", choices=("check-tag", "verify", "record", "select", "publish", "describe"))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--artifact-dir", type=Path)
@@ -421,7 +421,13 @@ def main(argv=None):
     root = args.root.resolve()
     artifact_dir = (args.artifact_dir or root / "dist").resolve()
     try:
-        if args.command == "check-tag":
+        if args.command == "describe":
+            require(args.repository, "GITHUB_REPOSITORY is required")
+            source = release_identity(root, args.repository)
+            result = {"repository": source["repository"], "sha": source["sha"],
+                      "workflow": Path(source["workflow"]).name, "version": source["version"],
+                      "cells": source["matrix"], "canonical": source["canonical"]}
+        elif args.command == "check-tag":
             result = {"tag": args.tag, "sha": validate_tag_target(root, args.tag)}
         elif args.command == "verify":
             files, asset_digests = _load_assets(artifact_dir, version(root))

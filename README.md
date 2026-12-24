@@ -30,6 +30,14 @@ python -X utf8 -B scripts/test_release_ci.py -v
 python -X utf8 -B scripts/package_release.py --output-dir "<候選套件目錄>"
 ~~~
 
-`requirements-dev.txt` 只包含打包 metadata 驗證用的開發依賴，不會放進 Skill 套件。Windows CI 使用 Python 3.10 與 3.14 驗證；`v*` tag 會跑完整矩陣，再由同次 workflow 建置、驗證 checksum 並發布套件。Skill 提示或規則變更，以及正式發版前，須執行完整模型盲測與獨立評分；一般 helper PR 不跑模型盲測。[模型評分](docs/review-reliability.md)
+`requirements-dev.txt` 只包含打包 metadata 驗證用的開發依賴，不會放進 Skill 套件。Windows CI 使用 Python 3.10 與 3.14。
+
+## 獨立發版
+
+1. 一般 helper PR 執行上方驗證。變更 Skill 提示或規則要在合併前跑[完整模型盲測與獨立評分](docs/review-reliability.md)。正式發版前核對候選 payload、矩陣和評分摘要，payload hash 不同就重跑。保留 17 個案例與兩個 holdout 的結果。
+2. 核對 `skills/release-reviewer/VERSION`、版本說明與 main 的候選提交，建立對應的 `vX.Y.Z`。tag 工作流程可沿用同提交十四天內的有效完整 CI，否則重跑矩陣。發布後核對 ZIP 和校驗檔。
+3. WorkflowKit 可自行決定何時更新。CI 以 `scripts/verified_tests.py` 執行完整單元測試，僅在指定案例確實通過時記錄 `review.release-inventory/v1`。此項只覆蓋 API、設定及資料表變更清單。
+
+本機可在 Skill 內容已提交時執行 `python -X utf8 -B scripts/verified_tests.py --preview-dir "$env:TEMP/reviewer-proof"`，只跑上述案例。另加 `--preview-archive <正式 ZIP 路徑>` 會逐檔比對並記錄該 ZIP 的 SHA-256。預檢供開發時使用，24 小時內有效，CI 不採用。
 
 [v0.15.1 版本說明](docs/releases/v0.15.1.md) · [版本紀錄](CHANGELOG.md) · [發版證據](docs/releases/)

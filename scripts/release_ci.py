@@ -140,6 +140,8 @@ def record(root, repository, directory):
              "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
              "files": {name: {"sha256": file_digests[name], "bytes": len(data)}
                        for name, data in files.items()}}
+    if os.environ.get("RELEASE_OBSERVED_CHECK") == "review.release-inventory/v1":
+        proof["checks"] = {"review.release-inventory/v1": "passed"}
     (directory / "release-proof.json").write_text(
         json.dumps(proof, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     return proof

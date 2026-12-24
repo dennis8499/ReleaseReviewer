@@ -81,7 +81,7 @@ jobs:
       - name: Install validation-only dependencies
         run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
       - name: Run the complete unit suite
-        run: python -X utf8 -B -m unittest discover -s tests -v
+        run: python -X utf8 -B scripts/verified_tests.py
       - name: Test tag and publication contracts
         run: python -X utf8 -B scripts/test_release_ci.py -v
       - name: Build canonical standalone Skill package
@@ -99,6 +99,15 @@ jobs:
             dist/release-reviewer-*.zip
             dist/release-reviewer-*.zip.sha256
             dist/release-proof.json
+          retention-days: 14
+          if-no-files-found: error
+      - name: Share the canonical check receipt without reuploading packages
+        if: matrix.cell == 'windows-py3.14' && github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: release-evidence-${{ github.sha }}-${{ github.run_attempt }}
+          path: dist/release-proof.json
           retention-days: 14
           if-no-files-found: error
 
@@ -123,4 +132,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REUSE_RUN_ID: ${{ needs.select.outputs.reuse_run_id }}
-        run: python -X utf8 -B scripts/release_ci.py publish --fallback-current-run --tag "$env:GITHUB_REF_NAME"
+        run: python -X utf8 -B scripts/release_ci.py publish --fallback-current-run --tag "$env:GITHUB_REF_NAME" --output release-publication.json
+      - name: Save verified formal asset digests
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-publication-${{ github.sha }}-${{ github.run_attempt }}
+          path: release-publication.json
+          retention-days: 14
+          if-no-files-found: error
